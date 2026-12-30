@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HSA Exam Slot Monitor Helper
 // @namespace    https://id.hsa.edu.vn/
-// @version      2.1.0
+// @version      2.1.1
 // @description  Trợ lý Multi-Account (không giới hạn số tài khoản) cho id.hsa.edu.vn + HSA Slot Monitor (Discord Edition): mỗi Chrome Profile chạy độc lập 1 mã tài khoản (acc1, acc2, acc3...), tự chọn Kỳ → Đợt → Điểm → Ca (data-slot-code) + bấm 'Tiếp theo', tự lùi bước khi đổi ca, tự bấm 'Thử lại' khi nghẽn 503/429, và dừng tại nút 'Xác nhận và đăng ký' để bạn tự bấm xác nhận.
 // @match        https://id.hsa.edu.vn/*
 // @grant        GM_xmlhttpRequest
@@ -530,7 +530,7 @@
   function checkGlobalAlerts() {
     const payNowBtn = document.querySelector('[data-testid="pay-now"]');
     if (payNowBtn) {
-      const modal = payNowBtn.closest(".ant-modal-content");
+      const modal = payNowBtn.closest(".ant-modal-content") || payNowBtn.closest('[role="dialog"]');
       if (modal) {
         const parsed = parseMotModal(modal);
         // Highlight "Để sau" on Attempt 1 so user doesn't trigger payThenLogout before booking Attempt 2!
@@ -563,7 +563,10 @@
           ? currentTarget.slot_key
           : "";
         reportSlotStatus(key, code, "full", txt.includes("28 ngày") ? "web_date_too_close" : "web_slot_full");
-        const pickOther = findButtonByText(document, "chọn ca khác");
+        const pickOther =
+          findButtonByText(document, "chọn ca thi khác") ||
+          findButtonByText(document, "chọn ngày thi khác") ||
+          findButtonByText(document, "chọn ca khác");
         if (pickOther && !pickOther.disabled && now - lastActionAt >= CLICK_COOLDOWN_MS) {
           lastActionAt = now;
           pickOther.click();
