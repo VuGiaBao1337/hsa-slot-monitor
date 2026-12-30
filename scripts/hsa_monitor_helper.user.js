@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HSA Exam Slot Monitor Helper
 // @namespace    https://id.hsa.edu.vn/
-// @version      2.4.1
+// @version      2.4.2
 // @description  Trợ lý Multi-Account cho id.hsa.edu.vn (+ mock local 127.0.0.1:8080) & HSA Slot Monitor: Pre-flight check hồ sơ/SĐT/ảnh/401, chống nhầm acc, nghe phản hồi API read-only, backoff theo Retry-After, chọn bước tốc độ cao (rAF), Auto-Fallback tức thì khi ca đầy, công tắc 🤖 AUTO (kèm 4 chốt an toàn) tự bấm Xác nhận → nối mạch Ca 1 → Ca 2 → mở sẵn VietQR, và copy nhanh biên nhận.
 // @match        https://id.hsa.edu.vn/*
 // @match        http://127.0.0.1:8080/*
@@ -31,7 +31,7 @@
 
   let apiBase = (GM_getValue(API_BASE_KEY, DEFAULT_API_BASE) || DEFAULT_API_BASE).replace(/\/+$/, "");
   let profileId = (GM_getValue("hsa_bot_profile_id", "acc1") || "acc1").trim().toLowerCase();
-  let autoConfirm = Boolean(GM_getValue("hsa_bot_auto_confirm", false));
+  let autoConfirm = GM_getValue("hsa_bot_auto_confirm_v2", true) !== false;
   let simStarted = !IS_LOCAL_MOCK; // On local mock, waits until user clicks ▶ Start in ⚙️ Sim settings
   let paused = false;
   let pausedReason = "";
@@ -610,7 +610,7 @@
 
   document.getElementById("hsa-btn-auto").addEventListener("click", () => {
     autoConfirm = !autoConfirm;
-    GM_setValue("hsa_bot_auto_confirm", autoConfirm);
+    GM_setValue("hsa_bot_auto_confirm_v2", autoConfirm);
     const btn = document.getElementById("hsa-btn-auto");
     if (btn) {
       btn.className = autoConfirm ? "auto-on" : "auto-off";
