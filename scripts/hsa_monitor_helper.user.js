@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HSA Exam Slot Monitor Helper
 // @namespace    https://id.hsa.edu.vn/
-// @version      2.4.2
+// @version      2.4.3
 // @description  Trợ lý Multi-Account cho id.hsa.edu.vn (+ mock local 127.0.0.1:8080) & HSA Slot Monitor: Pre-flight check hồ sơ/SĐT/ảnh/401, chống nhầm acc, nghe phản hồi API read-only, backoff theo Retry-After, chọn bước tốc độ cao (rAF), Auto-Fallback tức thì khi ca đầy, công tắc 🤖 AUTO (kèm 4 chốt an toàn) tự bấm Xác nhận → nối mạch Ca 1 → Ca 2 → mở sẵn VietQR, và copy nhanh biên nhận.
 // @match        https://id.hsa.edu.vn/*
 // @match        http://127.0.0.1:8080/*
@@ -43,6 +43,8 @@
   let lastAutoConfirmAt = 0;
   let lastAutoConfirmedKey = "";
   let lastAutoNavAt = 0;
+  let lastRefreshAttemptAt = 0;
+  let staleOpenSince = 0;
   let lastRetryBtnAt = 0;
   let retryBackoffMs = 1800;
   let retryNotBefore = 0;
@@ -788,16 +790,52 @@
     return false;
   }
 
+  function getCsrfToken() {
+    for (const part of document.cookie.split(";")) {
+      const s = part.trim();
+      if (s.startsWith("hsa_csrf=")) return decodeURIComponent(s.slice("hsa_csrf=".length));
+    }
+    return "";
+  }
+
+  async function tryRefreshSession() {
+    const now = Date.now();
+    if (now - lastRefreshAttemptAt < 10000) return false;
+    lastRefreshAttemptAt = now;
+    const csrf = getCsrfToken();
+    if (!csrf) return false;
+    try {
+      const r = await fetch(hsaApiUrl("/v1/auth/refresh"), {
+        method: "POST",
+        credentials: "include",
+        headers: { Accept: "application/json", "X-CSRF-Token": csrf },
+      });
+      return r.ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
   let identityFetchInFlight = false;
   async function refreshWebIdentity() {
     if (identityFetchInFlight) return;
     identityFetchInFlight = true;
     try {
-      const resp = await fetch(hsaApiUrl("/v1/me/bootstrap"), {
+      let resp = await fetch(hsaApiUrl("/v1/me/bootstrap"), {
         method: "GET",
         credentials: "include",
         headers: { Accept: "application/json" },
       });
+      if (resp.status === 401) {
+        const refreshed = await tryRefreshSession();
+        if (refreshed) {
+          resp = await fetch(hsaApiUrl("/v1/me/bootstrap"), {
+            method: "GET",
+            credentials: "include",
+            headers: { Accept: "application/json" },
+          });
+        }
+      }
       if (resp.status === 401) {
         markSession401();
       } else if (resp.ok) {
@@ -983,7 +1021,6 @@
   function enhanceRegistrationListPage() {
     if (!window.location.pathname.startsWith("/danh-sach-dang-ky")) return;
     const cards = Array.from(document.querySelectorAll("[data-slot-code]"));
-    if (!cards.length) return;
 
     const activeItems = [];
     for (const card of cards) {
@@ -1022,18 +1059,22 @@
       }
     }
 
-    knownActiveRegs = activeItems;
-    syncAttemptsToBot(activeItems);
-    renderPreflightPanel();
+    if (cards.length) {
+      knownActiveRegs = activeItems;
+      syncAttemptsToBot(activeItems);
+      renderPreflightPanel();
+    }
 
     // Auto-flow on /danh-sach-dang-ky when 🤖 AUTO is ON
-    if (autoConfirm && !paused && botConnected) {
+    if (autoConfirm && !paused && botConnected && simStarted) {
       const doneAll = Boolean(botData && botData.completed_all_attempts);
+      const modalOpen = Boolean(document.querySelector(".ant-modal-content"));
       const now = Date.now();
-      // If Attempt 1 done and target for Attempt 2 is ready -> jump straight to /dang-ky-thi!
-      if (!doneAll && currentTarget && now - lastAutoNavAt > 2500) {
+      // Jump straight to /dang-ky-thi for Attempt 1 (0/2) or Attempt 2 (1/2) when target is ready!
+      if (!doneAll && currentTarget && !modalOpen && now - lastAutoNavAt > 2500) {
         lastAutoNavAt = now;
-        setInfo("🚀 AUTO: Chuyển sang chọn Ca 2...");
+        const attNum = (botData && botData.attempt_number) || 1;
+        setInfo(`🚀 AUTO: Chuyển sang chọn Ca ${attNum}...`);
         window.location.href = "/dang-ky-thi";
         return;
       }
@@ -1047,7 +1088,6 @@
           setInfo("💳 AUTO: Đã mở sẵn VietQR — quét mã để thanh toán!");
           return;
         }
-        const modalOpen = Boolean(document.querySelector(".ant-modal-content"));
         if (!modalOpen) {
           const pendingPayBtn = cards
             .filter((c) => norm(c.textContent).includes("chờ thanh toán"))
@@ -1293,6 +1333,28 @@
     );
   }
 
+  function maybeEscapeStalePeriodsCache(reason) {
+    const now = Date.now();
+    if (!staleOpenSince) {
+      staleOpenSince = now;
+      return;
+    }
+    const elapsed = now - staleOpenSince;
+    if (elapsed >= 1500 && elapsed < 3800) {
+      window.dispatchEvent(new Event("focus"));
+      return;
+    }
+    if (elapsed >= 4000) {
+      const lastReload = Number(sessionStorage.getItem("hsa_stale_reload_at") || "0");
+      if (now - lastReload >= 12000) {
+        sessionStorage.setItem("hsa_stale_reload_at", String(now));
+        staleOpenSince = 0;
+        setInfo(`🔄 Đang tải lại danh sách đợt mở (${reason})...`);
+        window.location.reload();
+      }
+    }
+  }
+
   function inspectAndAssistDom() {
     checkSessionHealth();
     if (!evaluateAccountOwnership()) {
@@ -1317,6 +1379,16 @@
     }
     if (!window.location.pathname.startsWith("/dang-ky-thi")) {
       stopTitleBlink();
+      // Auto-jump from Home "/" straight to /dang-ky-thi when target opens and 🤖 AUTO is ON
+      const onHome = window.location.pathname === "/" || window.location.pathname === "";
+      const doneAll = Boolean(botData && botData.completed_all_attempts);
+      const hasSession = checkSessionHealth();
+      if (onHome && autoConfirm && !paused && botConnected && simStarted && hasSession &&
+          currentTarget && !doneAll && Date.now() - lastAutoNavAt > 2500) {
+        lastAutoNavAt = Date.now();
+        setInfo("🚀 AUTO: Đã mở ca — chuyển sang /dang-ky-thi...");
+        window.location.href = "/dang-ky-thi";
+      }
       return;
     }
     if (checkGlobalAlerts()) return;
@@ -1373,12 +1445,16 @@
 
     const step = detectActiveStep(activePanel);
     const cards = Array.from(activePanel.querySelectorAll('[role="button"]'));
-    if (!cards.length) return;
+    if (!cards.length) {
+      if (step === "PERIOD" || step === "BATCH") maybeEscapeStalePeriodsCache("danh sách trống");
+      return;
+    }
 
     const matched = matchCardForStep(step, cards, currentTarget);
     const now = Date.now();
 
     if (!matched) {
+      if (step === "PERIOD" || step === "BATCH") maybeEscapeStalePeriodsCache("chưa thấy đợt mở");
       if (now - lastActionAt >= CLICK_COOLDOWN_MS) {
         if (step === "SLOT") {
           const chgLoc = findChangeButton("thay đổi địa điểm");
@@ -1397,6 +1473,12 @@
     const disabled =
       matched.getAttribute("aria-disabled") === "true" ||
       matched.hasAttribute("disabled");
+    // If PERIOD or BATCH card is still disabled (stale 30s React Query cache right at 08:00), escape cache!
+    if (disabled && (step === "PERIOD" || step === "BATCH")) {
+      maybeEscapeStalePeriodsCache("đợt còn kẹt trạng thái Chưa mở");
+      return;
+    }
+    staleOpenSince = 0;
     const cardTxt = norm(matched.textContent);
     const looksFull =
       disabled ||
