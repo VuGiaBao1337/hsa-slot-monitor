@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         HSA Exam Slot Monitor Helper
 // @namespace    https://id.hsa.edu.vn/
-// @version      2.0.0
-// @description  Trợ lý Multi-Account (không giới hạn số tài khoản) cho id.hsa.edu.vn + HSA Slot Monitor (Discord Edition): mỗi Chrome Profile chạy độc lập 1 mã tài khoản (acc1, acc2, acc3...), tự chọn Kỳ → Đợt → Điểm → Ca (data-slot-code) và dừng tại nút 'Xác nhận và đăng ký' để bạn tự bấm xác nhận, cảnh báo âm thanh khi rớt phiên đăng nhập.
+// @version      2.1.0
+// @description  Trợ lý Multi-Account (không giới hạn số tài khoản) cho id.hsa.edu.vn + HSA Slot Monitor (Discord Edition): mỗi Chrome Profile chạy độc lập 1 mã tài khoản (acc1, acc2, acc3...), tự chọn Kỳ → Đợt → Điểm → Ca (data-slot-code) + bấm 'Tiếp theo', tự lùi bước khi đổi ca, tự bấm 'Thử lại' khi nghẽn 503/429, và dừng tại nút 'Xác nhận và đăng ký' để bạn tự bấm xác nhận.
 // @match        https://id.hsa.edu.vn/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -18,7 +18,7 @@
   const DEFAULT_API_BASE = "http://127.0.0.1:8000";
   const POLL_MS = 1500;
   const DOM_FALLBACK_MS = 450;
-  const CLICK_COOLDOWN_MS = 120;
+  const CLICK_COOLDOWN_MS = 75;
 
   let apiBase = (GM_getValue("hsa_bot_api_base", DEFAULT_API_BASE) || DEFAULT_API_BASE).replace(/\/+$/, "");
   let profileId = (GM_getValue("hsa_bot_profile_id", "acc1") || "acc1").trim().toLowerCase();
@@ -28,6 +28,7 @@
   let botData = null;
   let currentTarget = null;
   let lastActionAt = 0;
+  let lastRetryBtnAt = 0;
   let lastReportedFullKey = "";
   let lastRegisteredKey = "";
   let lastSyncedSig = "";
@@ -72,6 +73,18 @@
       .replace(/\s+/g, " ")
       .trim()
       .toLowerCase();
+  }
+
+  function normLoose(str) {
+    return norm(str)
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/đ/g, "d");
+  }
+
+  function textIncludes(hay, needle) {
+    if (!needle) return false;
+    return norm(hay).includes(norm(needle)) || normLoose(hay).includes(normLoose(needle));
   }
 
   function stripParenCode(name) {
@@ -360,7 +373,7 @@
       currentTarget = res.target || null;
       lastHighlightedConfirm = false;
       renderBar();
-      if (status === "full") scheduleDomAssist();
+      if (status === "full") scheduleDomAssist(80);
     } catch (_) {}
   }
 
@@ -420,7 +433,51 @@
   }
 
   function findChangeButton(labelContains) {
-    return Array.from(document.querySelectorAll("button")).find((b) => norm(b.textContent).includes(labelContains)) || null;
+    return Array.from(document.querySelectorAll("button")).find((b) => textIncludes(b.textContent, labelContains)) || null;
+  }
+
+  function checkCollapsedMismatchAndBacktrack(target) {
+    const panels = Array.from(document.querySelectorAll(".ant-collapse-item"));
+    const now = Date.now();
+    for (const panel of panels) {
+      if (panel.classList.contains("ant-collapse-item-active")) continue;
+      if (panel.classList.contains("hidden")) continue;
+      const header = panel.querySelector(".ant-collapse-header");
+      if (!header) continue;
+      const hTxt = norm(header.textContent);
+      // Only check panels that have already been chosen (have a "Thay đổi ..." button)
+      const chgBtn = Array.from(panel.querySelectorAll("button")).find((b) => textIncludes(b.textContent, "thay đổi"));
+      if (!chgBtn) continue;
+
+      if (hTxt.includes("đợt thi") && target.batch_name && !textIncludes(hTxt, target.batch_name)) {
+        if (now - lastActionAt >= CLICK_COOLDOWN_MS) {
+          lastActionAt = now;
+          chgBtn.click();
+          scheduleDomAssist(85);
+        }
+        return true;
+      }
+      if (hTxt.includes("địa điểm") && target.location_name && !textIncludes(hTxt, target.location_name)) {
+        if (now - lastActionAt >= CLICK_COOLDOWN_MS) {
+          lastActionAt = now;
+          chgBtn.click();
+          scheduleDomAssist(85);
+        }
+        return true;
+      }
+      if (hTxt.includes("ca thi") && target.slot_name) {
+        const slotMatches = textIncludes(hTxt, target.slot_name) && (!target.exam_date || textIncludes(hTxt, target.exam_date));
+        if (!slotMatches) {
+          if (now - lastActionAt >= CLICK_COOLDOWN_MS) {
+            lastActionAt = now;
+            chgBtn.click();
+            scheduleDomAssist(85);
+          }
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   function isLoadingIn(container) {
@@ -459,12 +516,12 @@
     }
     for (const card of cards) {
       const txt = norm(card.textContent);
-      if (step === "PERIOD" && pName && txt.includes(pName)) return card;
-      if (step === "BATCH" && bName && txt.includes(bName)) return card;
-      if (step === "LOCATION" && lName && txt.includes(lName)) return card;
+      if (step === "PERIOD" && pName && textIncludes(txt, pName)) return card;
+      if (step === "BATCH" && bName && textIncludes(txt, bName)) return card;
+      if (step === "LOCATION" && lName && textIncludes(txt, lName)) return card;
       if (step === "SLOT") {
-        if (sCode && txt.includes(sCode)) return card;
-        if (sName && txt.includes(sName) && (!sDate || txt.includes(sDate))) return card;
+        if (sCode && textIncludes(txt, sCode)) return card;
+        if (sName && textIncludes(txt, sName) && (!sDate || textIncludes(txt, sDate))) return card;
       }
     }
     return null;
@@ -476,24 +533,27 @@
       const modal = payNowBtn.closest(".ant-modal-content");
       if (modal) {
         const parsed = parseMotModal(modal);
+        // Highlight "Để sau" on Attempt 1 so user doesn't trigger payThenLogout before booking Attempt 2!
         if (botData && botData.attempt_number === 1) {
           const laterBtn = findButtonByText(modal, "để sau");
           if (laterBtn) laterBtn.classList.add("hsa-bot-confirm-ring");
         }
-        reportSlotStatus(
-          currentTarget && (!parsed.slot_code || norm(currentTarget.slot_code) === norm(parsed.slot_code))
-            ? currentTarget.slot_key
-            : "",
-          parsed.slot_code || (currentTarget ? currentTarget.slot_code : ""),
-          "registered",
-          "web_mot_modal",
-          parsed
-        );
+        // Strictly use parsed.slot_code from modal table — NEVER fall back to currentTarget (prevents 0/2 -> 2/2 double-count!)
+        if (parsed.slot_code) {
+          reportSlotStatus(
+            currentTarget && norm(currentTarget.slot_code) === norm(parsed.slot_code) ? currentTarget.slot_key : "",
+            parsed.slot_code,
+            "registered",
+            "web_mot_modal",
+            parsed
+          );
+        }
         return true;
       }
     }
 
     const alerts = document.querySelectorAll(".ant-alert, .ant-message-notice");
+    const now = Date.now();
     for (const el of alerts) {
       const txt = String(el.textContent || "");
       if (txt.includes("Ca thi đã hết chỗ") || txt.includes("cách nhau tối thiểu 28 ngày")) {
@@ -503,17 +563,23 @@
           ? currentTarget.slot_key
           : "";
         reportSlotStatus(key, code, "full", txt.includes("28 ngày") ? "web_date_too_close" : "web_slot_full");
+        const pickOther = findButtonByText(document, "chọn ca khác");
+        if (pickOther && !pickOther.disabled && now - lastActionAt >= CLICK_COOLDOWN_MS) {
+          lastActionAt = now;
+          pickOther.click();
+          scheduleDomAssist(85);
+        }
         return true;
       }
-      if (txt.includes("Đăng ký ca thi thành công")) {
-        reportSlotStatus(
-          currentTarget ? currentTarget.slot_key : "",
-          currentTarget ? currentTarget.slot_code : "",
-          "registered",
-          "web_success_toast"
-        );
-        return true;
-      }
+    }
+
+    // Auto-click "Thử lại" on transient 503/429 error alerts (rate-limited every 1.8s)
+    const retryBtn = findButtonByText(document, "thử lại");
+    if (retryBtn && !retryBtn.disabled && now - lastRetryBtnAt >= 1800) {
+      lastRetryBtnAt = now;
+      retryBtn.click();
+      scheduleDomAssist(250);
+      return true;
     }
     return false;
   }
@@ -527,6 +593,17 @@
     if (!window.location.pathname.startsWith("/dang-ky-thi")) return;
     if (checkGlobalAlerts()) return;
     if (paused) return;
+
+    if (!currentTarget) {
+      clearHighlights();
+      return;
+    }
+
+    // Always verify collapsed earlier steps still match currentTarget (even if already at confirm button!)
+    if (checkCollapsedMismatchAndBacktrack(currentTarget)) {
+      lastHighlightedConfirm = false;
+      return;
+    }
 
     // Final step: scroll & focus "Xác nhận và đăng ký" and STOP so the user clicks confirm!
     const confirmBtn = findButtonByText(document, "xác nhận và đăng ký");
@@ -542,11 +619,6 @@
     }
     lastHighlightedConfirm = false;
 
-    if (!currentTarget) {
-      clearHighlights();
-      return;
-    }
-
     const activePanel = document.querySelector(".ant-collapse-item-active");
     if (!activePanel || isLoadingIn(activePanel)) return;
 
@@ -561,10 +633,10 @@
       if (now - lastActionAt >= CLICK_COOLDOWN_MS) {
         if (step === "SLOT") {
           const chgLoc = findChangeButton("thay đổi địa điểm");
-          if (chgLoc) { lastActionAt = now; chgLoc.click(); return; }
+          if (chgLoc) { lastActionAt = now; chgLoc.click(); scheduleDomAssist(85); return; }
         } else if (step === "LOCATION") {
           const chgBatch = findChangeButton("thay đổi đợt");
-          if (chgBatch) { lastActionAt = now; chgBatch.click(); return; }
+          if (chgBatch) { lastActionAt = now; chgBatch.click(); scheduleDomAssist(85); return; }
         }
       }
       return;
@@ -594,6 +666,7 @@
     if (!isPressed && !disabled) {
       lastActionAt = now;
       matched.click();
+      scheduleDomAssist(85);
       return;
     }
 
@@ -601,15 +674,16 @@
     if (nextBtn && !nextBtn.disabled) {
       lastActionAt = now;
       nextBtn.click();
+      scheduleDomAssist(85);
     }
   }
 
-  function scheduleDomAssist() {
-    if (domDebounceTimer) return;
+  function scheduleDomAssist(delayMs = 80) {
+    if (domDebounceTimer) clearTimeout(domDebounceTimer);
     domDebounceTimer = setTimeout(() => {
       domDebounceTimer = null;
       inspectAndAssistDom();
-    }, 80);
+    }, delayMs);
   }
 
   const observer = new MutationObserver(() => scheduleDomAssist());
