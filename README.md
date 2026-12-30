@@ -6,6 +6,33 @@ Hỗ trợ **không giới hạn số tài khoản** (`acc1`, `acc2`, `acc3`...)
 
 ---
 
+## Cấu trúc thư mục
+
+```text
+hsa-slot-monitor/
+├── main.py                  # Entrypoint (python3 main.py | --setup | --check)
+├── requirements.txt
+├── .env.example
+├── src/
+│   ├── bot.py               # Core HSA scanner + Discord Bot + Auto-Provision
+│   ├── config.py            # Cấu hình, lịch HSA 2027 (QĐ 6886), Slash Commands
+│   ├── storage.py           # SQLite3 WAL (auto-checkpoint)
+│   ├── dashboard.py         # FastAPI Dashboard (127.0.0.1:8000)
+│   ├── photo_prep.py        # Cắt ảnh chân dung 3:4 (<1MB) & nén CCCD (<3MB)
+│   └── recaptcha.py         # Điều phối reCAPTCHA thủ công
+├── scripts/
+│   ├── run.sh               # Khởi chạy nền Termux (tmux + wake-lock)
+│   ├── run.bat              # Khởi chạy nhanh Windows PC
+│   └── hsa_monitor_helper.user.js
+├── assets/
+│   └── hsa_bot_logo.png
+└── docs/
+    ├── API_VERIFICATION.md
+    └── HSA_API_REPORT.pdf
+```
+
+---
+
 ## Lịch thi HSA 2027 chính thức (QĐ 6886/QĐ-ĐHQGHN — 25/12/2026)
 
 - **Lập tài khoản dự thi**: `09:00 ngày 08/01/2027` → `17:00 ngày 23/01/2027`
@@ -53,7 +80,7 @@ Hỗ trợ **không giới hạn số tài khoản** (`acc1`, `acc2`, `acc3`...)
 
 1. Cài **Python 3.11+** (nhớ tích *Add python.exe to PATH*).
 2. Copy file `.env.example` thành `.env` và điền `DISCORD_TOKEN`, `DISCORD_CHANNEL_ID`, `DISCORD_UID`.
-3. Double-click **`run.bat`** — tự cài thư viện, mở Dashboard `http://127.0.0.1:8000` và chạy bot.
+3. Double-click **`scripts/run.bat`** — tự cài thư viện, hỏi 3 thông tin Discord lần đầu, mở Dashboard `http://127.0.0.1:8000` và chạy bot.
 4. Tạo **2 (hoặc nhiều) Chrome Profile** cho từng tài khoản HSA:
    - Cài **Tampermonkey** trên mỗi Chrome Profile → bấm nút **`🧩 Userscript`** trên Dashboard để cài `hsa_monitor_helper.user.js`.
    - Mở `https://id.hsa.edu.vn/dang-ky-thi` → bấm vào nhãn **`acc1`** trên thanh mini góc dưới phải để đặt mã profile khớp với Dashboard (`acc1`, `acc2`, `acc3`...).
@@ -68,16 +95,16 @@ pkg install -y python tmux termux-api
 cd ~/hsa-slot-monitor
 pip install -r requirements.txt
 cp .env.example .env && nano .env
-chmod +x run.sh
-./run.sh start
+chmod +x scripts/run.sh
+./scripts/run.sh start
 ```
 
 Các lệnh quản lý trên Termux:
 ```bash
-./run.sh status   # Xem trạng thái
-./run.sh attach   # Xem console tmux (thoát nền: Ctrl+B rồi D)
-./run.sh logs     # Xem file log hsa_monitor.log
-./run.sh stop     # Dừng bot & nhả termux-wake-unlock
+./scripts/run.sh status   # Xem trạng thái
+./scripts/run.sh attach   # Xem console tmux (thoát nền: Ctrl+B rồi D)
+./scripts/run.sh logs     # Xem file log hsa_monitor.log
+./scripts/run.sh stop     # Dừng bot & nhả termux-wake-unlock
 ```
 
 ---

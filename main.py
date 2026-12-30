@@ -18,8 +18,9 @@ import sys
 
 import uvicorn
 
-from dashboard import create_dashboard_app
-from hsa_bot import BotConfig, HSAMonitorBot
+from src.bot import HSAMonitorBot
+from src.config import BotConfig
+from src.dashboard import create_dashboard_app
 
 logger = logging.getLogger("hsa_monitor.main")
 

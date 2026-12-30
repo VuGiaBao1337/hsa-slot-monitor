@@ -16,8 +16,25 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
-from hsa_bot import HSAMonitorBot, _parse_csv, _parse_target_pairs
-from photo_prep import format_hsa_photo
+from src.bot import HSAMonitorBot
+from src.config import _parse_csv, _parse_target_pairs
+from src.photo_prep import format_hsa_photo
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_STATIC_CACHE: dict[str, tuple[int, bytes]] = {}
+
+
+def _read_cached_asset(path: Path) -> bytes:
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"Asset not found: {path.name}")
+    mtime = path.stat().st_mtime_ns
+    key = str(path)
+    cached = _STATIC_CACHE.get(key)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+    data = path.read_bytes()
+    _STATIC_CACHE[key] = (mtime, data)
+    return data
 
 logger = logging.getLogger("hsa_monitor.dashboard")
 
@@ -741,11 +758,9 @@ def create_dashboard_app(bot: HSAMonitorBot) -> FastAPI:
 
     @app.get("/userscript/hsa-monitor-helper.user.js")
     async def serve_userscript() -> PlainTextResponse:
-        script_path = Path(__file__).resolve().parent / "hsa_monitor_helper.user.js"
-        if not script_path.is_file():
-            raise HTTPException(status_code=404, detail="Userscript not found")
+        raw = _read_cached_asset(PROJECT_ROOT / "scripts" / "hsa_monitor_helper.user.js")
         return PlainTextResponse(
-            content=script_path.read_text(encoding="utf-8"),
+            content=raw.decode("utf-8"),
             media_type="application/javascript; charset=utf-8",
         )
 
@@ -882,9 +897,7 @@ def create_dashboard_app(bot: HSAMonitorBot) -> FastAPI:
 
     @app.get("/logo.png")
     async def serve_logo() -> Response:
-        logo_path = Path(__file__).resolve().parent / "hsa_bot_logo.png"
-        if not logo_path.is_file():
-            raise HTTPException(status_code=404, detail="Logo not found")
-        return Response(content=logo_path.read_bytes(), media_type="image/png")
+        raw = _read_cached_asset(PROJECT_ROOT / "assets" / "hsa_bot_logo.png")
+        return Response(content=raw, media_type="image/png")
 
     return app
