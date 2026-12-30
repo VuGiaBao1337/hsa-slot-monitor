@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HSA Exam Slot Monitor Helper
 // @namespace    https://id.hsa.edu.vn/
-// @version      2.2.0
+// @version      2.2.1
 // @description  Trợ lý Multi-Account (không giới hạn số tài khoản) cho id.hsa.edu.vn + HSA Slot Monitor (Discord Edition): mỗi Chrome Profile chạy độc lập 1 mã tài khoản (acc1, acc2, acc3...), đối chiếu ngược Email đang đăng nhập (/v1/me/bootstrap) khóa chống nhầm acc, tự chọn Kỳ → Đợt → Điểm → Ca (data-slot-code) + bấm 'Tiếp theo', tự lùi bước khi đổi ca, tự bấm 'Thử lại' khi nghẽn 503/429, và dừng tại nút 'Xác nhận và đăng ký' để bạn tự bấm xác nhận.
 // @match        https://id.hsa.edu.vn/*
 // @grant        GM_xmlhttpRequest
@@ -512,7 +512,10 @@
     const panels = Array.from(document.querySelectorAll(".ant-collapse-item"));
     const now = Date.now();
     for (const panel of panels) {
-      if (panel.classList.contains("ant-collapse-item-active")) continue;
+      // Stop at the currently active step: in yot(), U(xs.BATCH) keeps downstream steps
+      // (location/slot) collapsed with stale summaries until F() selects the new step.
+      // Only backtrack to panels strictly BEFORE the active step (or any panel when at CONFIRM).
+      if (panel.classList.contains("ant-collapse-item-active")) break;
       if (panel.classList.contains("hidden")) continue;
       const header = panel.querySelector(".ant-collapse-header");
       if (!header) continue;
@@ -521,6 +524,14 @@
       const chgBtn = Array.from(panel.querySelectorAll("button")).find((b) => textIncludes(b.textContent, "thay đổi"));
       if (!chgBtn) continue;
 
+      if (hTxt.includes("kỳ thi") && target.period_name && !textIncludes(hTxt, stripParenCode(target.period_name))) {
+        if (now - lastActionAt >= CLICK_COOLDOWN_MS) {
+          lastActionAt = now;
+          chgBtn.click();
+          scheduleDomAssist(85);
+        }
+        return true;
+      }
       if (hTxt.includes("đợt thi") && target.batch_name && !textIncludes(hTxt, target.batch_name)) {
         if (now - lastActionAt >= CLICK_COOLDOWN_MS) {
           lastActionAt = now;
@@ -624,17 +635,26 @@
       }
     }
 
-    const alerts = document.querySelectorAll(".ant-alert, .ant-message-notice");
+    // Strictly query error alerts only (NEVER .ant-alert-warning: yot()'s static "Lưu ý"
+    // warning banner always contains "cách nhau tối thiểu 28 ngày"!).
+    const alerts = document.querySelectorAll(".ant-alert-error, .ant-message-error");
     const now = Date.now();
     for (const el of alerts) {
       const txt = String(el.textContent || "");
-      if (txt.includes("Ca thi đã hết chỗ") || txt.includes("cách nhau tối thiểu 28 ngày")) {
+      const isFull = txt.includes("Ca thi đã hết chỗ") || txt.includes("Ca thi này đã hết chỗ");
+      const isTooClose = txt.includes("Ngày thi này quá gần") || txt.includes("cách nhau tối thiểu 28 ngày");
+      const isNotOpen = txt.includes("Ca thi này hiện chưa mở đăng ký");
+      if (isFull || isTooClose || isNotOpen) {
         const m = txt.match(/\(([^)]+)\)/);
         const code = m ? m[1].trim() : (currentTarget ? currentTarget.slot_code : "");
         const key = currentTarget && (!code || norm(currentTarget.slot_code) === norm(code))
           ? currentTarget.slot_key
           : "";
-        reportSlotStatus(key, code, "full", txt.includes("28 ngày") ? "web_date_too_close" : "web_slot_full");
+        const reason = isTooClose ? "web_date_too_close" : (isNotOpen ? "web_slot_not_open" : "web_slot_full");
+        // Report full only for the offending slot (deduped) — DO NOT block DOM navigation while alert stays mounted!
+        if (code && (!currentTarget || norm(currentTarget.slot_code) === norm(code))) {
+          reportSlotStatus(key, code, "full", reason);
+        }
         const pickOther =
           findButtonByText(document, "chọn ca thi khác") ||
           findButtonByText(document, "chọn ngày thi khác") ||
@@ -643,8 +663,9 @@
           lastActionAt = now;
           pickOther.click();
           scheduleDomAssist(85);
+          return true;
         }
-        return true;
+        // Alert M in yot() stays mounted on xs.SLOT until a new slot is chosen -> keep navigating!
       }
     }
 
@@ -717,6 +738,9 @@
         } else if (step === "LOCATION") {
           const chgBatch = findChangeButton("thay đổi đợt");
           if (chgBatch) { lastActionAt = now; chgBatch.click(); scheduleDomAssist(85); return; }
+        } else if (step === "BATCH") {
+          const chgPeriod = findChangeButton("thay đổi kỳ");
+          if (chgPeriod) { lastActionAt = now; chgPeriod.click(); scheduleDomAssist(85); return; }
         }
       }
       return;
