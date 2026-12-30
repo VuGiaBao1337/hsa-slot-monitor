@@ -128,6 +128,7 @@ DISCORD_SLASH_COMMANDS: list[dict[str, Any]] = [
             },
             {"name": "id", "description": "Mã tài khoản (VD: acc2, minh)", "type": 3, "required": False},
             {"name": "label", "description": "Tên hiển thị (VD: Acc 2 - Nam)", "type": 3, "required": False},
+            {"name": "email", "description": "Email HSA để Userscript khóa chống nhầm acc (gõ 'clear' để bỏ)", "type": 3, "required": False},
             {"name": "channel", "description": "Discord Channel ID riêng cho acc này (gõ 'default' để bỏ)", "type": 3, "required": False},
             {"name": "user_id", "description": "Discord User ID để tag riêng cho acc này (gõ 'default' để bỏ)", "type": 3, "required": False},
             {"name": "active", "description": "Bật/tắt nhận cảnh báo cho acc này", "type": 5, "required": False},

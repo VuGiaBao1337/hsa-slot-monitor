@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         HSA Exam Slot Monitor Helper
 // @namespace    https://id.hsa.edu.vn/
-// @version      2.1.1
-// @description  Trợ lý Multi-Account (không giới hạn số tài khoản) cho id.hsa.edu.vn + HSA Slot Monitor (Discord Edition): mỗi Chrome Profile chạy độc lập 1 mã tài khoản (acc1, acc2, acc3...), tự chọn Kỳ → Đợt → Điểm → Ca (data-slot-code) + bấm 'Tiếp theo', tự lùi bước khi đổi ca, tự bấm 'Thử lại' khi nghẽn 503/429, và dừng tại nút 'Xác nhận và đăng ký' để bạn tự bấm xác nhận.
+// @version      2.2.0
+// @description  Trợ lý Multi-Account (không giới hạn số tài khoản) cho id.hsa.edu.vn + HSA Slot Monitor (Discord Edition): mỗi Chrome Profile chạy độc lập 1 mã tài khoản (acc1, acc2, acc3...), đối chiếu ngược Email đang đăng nhập (/v1/me/bootstrap) khóa chống nhầm acc, tự chọn Kỳ → Đợt → Điểm → Ca (data-slot-code) + bấm 'Tiếp theo', tự lùi bước khi đổi ca, tự bấm 'Thử lại' khi nghẽn 503/429, và dừng tại nút 'Xác nhận và đăng ký' để bạn tự bấm xác nhận.
 // @match        https://id.hsa.edu.vn/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -37,6 +37,9 @@
   let lastZeroHourRefreshed = false;
   let wasLoggedIn = false;
   let lastDropBeepAt = 0;
+  let webIdentity = { email: "", candidateCode: "", isReadyToRegister: null, checkedAt: 0 };
+  let accountMismatch = false;
+  let lastMismatchBeepAt = 0;
 
   function apiRequest(method, path, body = null) {
     return new Promise((resolve, reject) => {
@@ -271,8 +274,13 @@
     const hasCsrf = document.cookie.split(";").some((c) => c.trim().startsWith("hsa_csrf="));
     if (hasCsrf) {
       wasLoggedIn = true;
-      bar.classList.remove("session-drop");
+      if (!accountMismatch) bar.classList.remove("session-drop");
+      if (Date.now() - webIdentity.checkedAt > 30000) {
+        refreshWebIdentity();
+      }
     } else if (wasLoggedIn) {
+      webIdentity = { email: "", candidateCode: "", isReadyToRegister: null, checkedAt: 0 };
+      accountMismatch = false;
       bar.classList.add("session-drop");
       if (Date.now() - lastDropBeepAt > 12000) {
         lastDropBeepAt = Date.now();
@@ -282,12 +290,66 @@
     return hasCsrf;
   }
 
+  let identityFetchInFlight = false;
+  async function refreshWebIdentity() {
+    if (identityFetchInFlight) return;
+    identityFetchInFlight = true;
+    try {
+      const resp = await fetch("https://api.hsa.edu.vn/v1/me/bootstrap", {
+        method: "GET",
+        credentials: "include",
+        headers: { Accept: "application/json" },
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        const acc = (data && data.account) || {};
+        const prof = (data && data.profile) || {};
+        webIdentity = {
+          email: norm(acc.identity || ""),
+          candidateCode: String(acc.candidateCode || "").trim(),
+          isReadyToRegister: typeof prof.isReadyToRegister === "boolean" ? prof.isReadyToRegister : null,
+          checkedAt: Date.now(),
+        };
+      } else {
+        webIdentity.checkedAt = Date.now();
+      }
+    } catch (_) {
+      webIdentity.checkedAt = Date.now();
+    } finally {
+      identityFetchInFlight = false;
+      evaluateAccountOwnership();
+      renderBar();
+    }
+  }
+
+  function evaluateAccountOwnership() {
+    const expected = norm((botData && botData.expected_email) || "");
+    if (!expected || !webIdentity.email) {
+      accountMismatch = false;
+      return true;
+    }
+    const ok = webIdentity.email === expected;
+    accountMismatch = !ok;
+    if (accountMismatch) {
+      bar.classList.add("session-drop");
+      clearHighlights();
+      if (Date.now() - lastMismatchBeepAt > 15000) {
+        lastMismatchBeepAt = Date.now();
+        playAlertBeep(440, 420);
+      }
+    } else if (wasLoggedIn) {
+      bar.classList.remove("session-drop");
+    }
+    return ok;
+  }
+
   function renderBar() {
     const dot = document.getElementById("hsa-dot");
     const goBtn = document.getElementById("hsa-btn-go");
     const profEl = document.getElementById("hsa-prof");
     const hasCsrf = checkSessionHealth();
-    dot.classList.toggle("ok", botConnected && hasCsrf);
+    evaluateAccountOwnership();
+    dot.classList.toggle("ok", botConnected && hasCsrf && !accountMismatch);
     if (profEl) profEl.textContent = (botData && botData.profile_label) ? botData.profile_label : profileId;
 
     if (!botConnected) {
@@ -298,6 +360,16 @@
     if (!hasCsrf) {
       goBtn.style.display = "none";
       setInfo(wasLoggedIn ? "🚨 RỚT PHIÊN! Đăng nhập lại ngay!" : "🔴 Chưa đăng nhập HSA!");
+      return;
+    }
+    if (accountMismatch) {
+      goBtn.style.display = "none";
+      setInfo(`⛔ NHẦM ACC! Web: ${webIdentity.email} ≠ ${profileId} (${botData.expected_email})`);
+      return;
+    }
+    if (webIdentity.isReadyToRegister === false) {
+      goBtn.style.display = "none";
+      setInfo("⚠️ Hồ sơ chưa đủ ĐK (cần hoàn thiện hồ sơ / XMSĐT)!");
       return;
     }
     if (paused) {
@@ -589,6 +661,11 @@
 
   function inspectAndAssistDom() {
     checkSessionHealth();
+    if (!evaluateAccountOwnership()) {
+      clearHighlights();
+      renderBar();
+      return;
+    }
     if (window.location.pathname.startsWith("/danh-sach-dang-ky")) {
       syncFromRegistrationListPage();
       return;

@@ -48,6 +48,7 @@ class ProfileUpsertRequest(BaseModel):
     shifts: str = Field(default="")
     target_pairs: str = Field(default="")
     min_seats: int = Field(default=1, ge=1, le=500)
+    hsa_email: str | None = Field(default=None)
     discord_channel_id: str | None = Field(default=None)
     discord_user_id: str | None = Field(default=None)
 
@@ -784,6 +785,7 @@ def create_dashboard_app(bot: HSAMonitorBot) -> FastAPI:
             shifts=_parse_csv(body.shifts),
             target_pairs=_parse_target_pairs(body.target_pairs),
             min_seats=body.min_seats,
+            hsa_email=body.hsa_email,
             discord_channel_id=body.discord_channel_id,
             discord_user_id=body.discord_user_id,
             source="dashboard",

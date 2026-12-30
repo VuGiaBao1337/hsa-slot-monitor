@@ -398,6 +398,7 @@ class HSAMonitorBot:
             "max_attempts": self.config.max_attempts,
             "registered_attempts": [],
             "pinned_slot_key": "",
+            "hsa_email": "",
             "discord_channel_id": "",
             "discord_user_id": "",
         }
@@ -429,6 +430,7 @@ class HSAMonitorBot:
         if isinstance(raw.get("registered_attempts"), list):
             base["registered_attempts"] = [a for a in raw["registered_attempts"] if isinstance(a, dict)]
         base["pinned_slot_key"] = str(raw.get("pinned_slot_key") or "").strip()
+        base["hsa_email"] = str(raw.get("hsa_email") or "").strip().lower()
         base["discord_channel_id"] = str(raw.get("discord_channel_id") or "").strip()
         base["discord_user_id"] = str(raw.get("discord_user_id") or "").strip()
         return base
@@ -501,6 +503,7 @@ class HSAMonitorBot:
                 "attempts_count": len(p["registered_attempts"]),
                 "completed": len(p["registered_attempts"]) >= p["max_attempts"],
                 "pinned_slot_key": p["pinned_slot_key"],
+                "hsa_email": p.get("hsa_email", ""),
                 "discord_channel_id": p["discord_channel_id"],
                 "discord_user_id": p["discord_user_id"],
             })
@@ -517,6 +520,7 @@ class HSAMonitorBot:
         shifts: list[str] | None = None,
         min_seats: int | None = None,
         target_pairs: list[list[str]] | None = None,
+        hsa_email: str | None = None,
         discord_channel_id: str | None = None,
         discord_user_id: str | None = None,
         source: str = "system",
@@ -529,6 +533,8 @@ class HSAMonitorBot:
             prof["label"] = label.strip()[:40]
         if active is not None:
             prof["active"] = bool(active)
+        if hsa_email is not None:
+            prof["hsa_email"] = hsa_email.strip().lower()
         if locations is not None:
             prof["locations"] = [x.strip().lower() for x in locations if x.strip()]
         if periods is not None:
@@ -1561,6 +1567,7 @@ class HSAMonitorBot:
             "ok": True,
             "profile_id": pid,
             "profile_label": prof["label"],
+            "expected_email": prof.get("hsa_email", ""),
             "profiles_count": len(self._profiles),
             "server_time": now,
             "clock_skew_ms": self._clock_skew_ms,
@@ -3440,6 +3447,7 @@ class HSAMonitorBot:
             action = str(opts.get("action") or "list").lower()
             pid = str(opts.get("id") or "").strip()
             label = str(opts.get("label") or "").strip()
+            email_raw = opts.get("email")
             ch_raw = opts.get("channel")
             uid_raw = opts.get("user_id")
             active_raw = opts.get("active")
@@ -3449,6 +3457,9 @@ class HSAMonitorBot:
                     pkwargs["label"] = label
                 elif action == "add":
                     pkwargs["label"] = pid.upper()
+                if email_raw is not None:
+                    eval_str = str(email_raw).strip().lower()
+                    pkwargs["hsa_email"] = "" if eval_str in ("default", "clear", "none") else eval_str
                 if ch_raw is not None:
                     cval = str(ch_raw).strip()
                     pkwargs["discord_channel_id"] = "" if cval.lower() in ("default", "clear", "none") else cval
@@ -3469,6 +3480,8 @@ class HSAMonitorBot:
                 shf = ", ".join(p["shifts"]) or "Tất cả"
                 st_icon = "🟢" if p["active"] else "⏸"
                 extra = ""
+                if p.get("hsa_email"):
+                    extra += f" | Email khóa: `{p['hsa_email']}`"
                 if p.get("discord_channel_id"):
                     extra += f" | Kênh: `<#{p['discord_channel_id']}>`"
                 if p.get("discord_user_id"):
@@ -3534,7 +3547,8 @@ class HSAMonitorBot:
         shf = ", ".join(prof["shifts"]) or "Tất cả"
         return (
             f"• **Tài khoản:** `{prof['id']}` ({prof['label']}) — Đã ĐK **{len(prof['registered_attempts'])}/{prof['max_attempts']}**\n"
-            f"• **Cặp đợt săn 2 ca:** `{pairs}` (cách ≥{prof['min_days_between_exams']} ngày)\n"
+            + (f"• **Email khóa chống nhầm acc:** `{prof['hsa_email']}`\n" if prof.get("hsa_email") else "")
+            + f"• **Cặp đợt săn 2 ca:** `{pairs}` (cách ≥{prof['min_days_between_exams']} ngày)\n"
             f"• **Địa điểm:** `{locs}`\n"
             f"• **Đợt thi:** `{pers}`\n"
             f"• **Ca / Ngày đẹp:** `{shf}`\n"
