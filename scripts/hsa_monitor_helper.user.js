@@ -1,12 +1,15 @@
 // ==UserScript==
 // @name         HSA Exam Slot Monitor Helper
 // @namespace    https://id.hsa.edu.vn/
-// @version      2.2.1
-// @description  Trợ lý Multi-Account (không giới hạn số tài khoản) cho id.hsa.edu.vn + HSA Slot Monitor (Discord Edition): mỗi Chrome Profile chạy độc lập 1 mã tài khoản (acc1, acc2, acc3...), đối chiếu ngược Email đang đăng nhập (/v1/me/bootstrap) khóa chống nhầm acc, tự chọn Kỳ → Đợt → Điểm → Ca (data-slot-code) + bấm 'Tiếp theo', tự lùi bước khi đổi ca, tự bấm 'Thử lại' khi nghẽn 503/429, và dừng tại nút 'Xác nhận và đăng ký' để bạn tự bấm xác nhận.
+// @version      2.4.0
+// @description  Trợ lý Multi-Account cho id.hsa.edu.vn (+ mock local 127.0.0.1:8080) & HSA Slot Monitor: Pre-flight check hồ sơ/SĐT/ảnh/401, chống nhầm acc, nghe phản hồi API read-only, backoff theo Retry-After, chọn bước tốc độ cao (rAF), Auto-Fallback tức thì khi ca đầy, công tắc 🤖 AUTO (kèm 4 chốt an toàn) tự bấm Xác nhận → nối mạch Ca 1 → Ca 2 → mở sẵn VietQR, và copy nhanh biên nhận.
 // @match        https://id.hsa.edu.vn/*
+// @match        http://127.0.0.1:8080/*
+// @match        http://localhost:8080/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        unsafeWindow
 // @connect      127.0.0.1
 // @connect      localhost
 // @run-at       document-idle
@@ -15,31 +18,64 @@
 (function () {
   "use strict";
 
-  const DEFAULT_API_BASE = "http://127.0.0.1:8000";
-  const POLL_MS = 1500;
-  const DOM_FALLBACK_MS = 450;
-  const CLICK_COOLDOWN_MS = 75;
+  const PAGE_WIN = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
+  if (PAGE_WIN.__hsaHelperMounted) return;
+  PAGE_WIN.__hsaHelperMounted = true;
+  const IS_LOCAL_MOCK = /^(127\.0\.0\.1|localhost)$/i.test(window.location.hostname);
+  const DEFAULT_API_BASE = IS_LOCAL_MOCK ? window.location.origin : "http://127.0.0.1:8000";
+  const API_BASE_KEY = IS_LOCAL_MOCK ? "hsa_bot_api_base_local" : "hsa_bot_api_base";
 
-  let apiBase = (GM_getValue("hsa_bot_api_base", DEFAULT_API_BASE) || DEFAULT_API_BASE).replace(/\/+$/, "");
+  const POLL_MS = 1500;
+  const DOM_FALLBACK_MS = 350;
+  const CLICK_COOLDOWN_MS = 20;
+
+  let apiBase = (GM_getValue(API_BASE_KEY, DEFAULT_API_BASE) || DEFAULT_API_BASE).replace(/\/+$/, "");
   let profileId = (GM_getValue("hsa_bot_profile_id", "acc1") || "acc1").trim().toLowerCase();
+  let autoConfirm = Boolean(GM_getValue("hsa_bot_auto_confirm", false));
   let paused = false;
+  let pausedReason = "";
 
   let botConnected = false;
   let botData = null;
   let currentTarget = null;
   let lastActionAt = 0;
+  let lastAutoConfirmAt = 0;
+  let lastAutoConfirmedKey = "";
+  let lastAutoNavAt = 0;
   let lastRetryBtnAt = 0;
+  let retryBackoffMs = 1800;
+  let retryNotBefore = 0;
   let lastReportedFullKey = "";
   let lastRegisteredKey = "";
   let lastSyncedSig = "";
   let domDebounceTimer = null;
   let lastHighlightedConfirm = false;
-  let lastZeroHourRefreshed = false;
+  let triggeredOpenWindows = new Set();
+  let dynamicOpenTimesMs = []; // registerOpenAt timestamps from /v1/exam/periods
+  let knownActiveRegs = [];    // from /v1/exam/registrations/me or DOM
   let wasLoggedIn = false;
+  let sessionExpired401 = false;
   let lastDropBeepAt = 0;
-  let webIdentity = { email: "", candidateCode: "", isReadyToRegister: null, checkedAt: 0 };
+  let webIdentity = {
+    email: "",
+    fullName: "",
+    candidateCode: "",
+    isReadyToRegister: null,
+    phoneVerified: null,
+    hasAllPhotos: null,
+    faceBlocking: null,
+    blockingSections: [],
+    checkedAt: 0,
+  };
   let accountMismatch = false;
   let lastMismatchBeepAt = 0;
+  let titleBlinkTimer = null;
+  let originalDocTitle = document.title || "HSA";
+  let preflightOpen = false;
+
+  function hsaApiUrl(path) {
+    return IS_LOCAL_MOCK ? path : `https://api.hsa.edu.vn${path}`;
+  }
 
   function apiRequest(method, path, body = null) {
     return new Promise((resolve, reject) => {
@@ -94,15 +130,43 @@
     return String(name || "").replace(/\s*\([^)]*\)\s*$/, "").trim();
   }
 
-  function getServerDateVN() {
+  function getServerNowMs() {
     const skew = (botData && typeof botData.clock_skew_ms === "number") ? botData.clock_skew_ms : 0;
-    return new Date(Date.now() + skew + 7 * 3600 * 1000);
+    return Date.now() + skew;
+  }
+
+  function getServerDateVN() {
+    return new Date(getServerNowMs() + 7 * 3600 * 1000);
   }
 
   function fmtServerClock() {
     const vn = getServerDateVN();
     const pad = (n) => String(n).padStart(2, "0");
     return `${pad(vn.getUTCHours())}:${pad(vn.getUTCMinutes())}:${pad(vn.getUTCSeconds())}`;
+  }
+
+  function isoToDDMMYYYY(iso) {
+    const m = String(iso || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+    return m ? `${m[3]}/${m[2]}/${m[1]}` : "";
+  }
+
+  function parseDDMMYYYY(str) {
+    const m = String(str || "").match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+    if (!m) return null;
+    return Date.UTC(Number(m[3]), Number(m[2]) - 1, Number(m[1]));
+  }
+
+  function minGapDaysFromActiveRegs(examDateDDMMYYYY) {
+    const targetMs = parseDDMMYYYY(examDateDDMMYYYY);
+    if (!targetMs || !knownActiveRegs.length) return null;
+    let minDays = Infinity;
+    for (const r of knownActiveRegs) {
+      const rMs = parseDDMMYYYY(r.exam_date || isoToDDMMYYYY(r.eventAt));
+      if (!rMs) continue;
+      const diff = Math.round(Math.abs(targetMs - rMs) / 86400000);
+      if (diff < minDays) minDays = diff;
+    }
+    return Number.isFinite(minDays) ? minDays : null;
   }
 
   function playAlertBeep(freq = 760, durationMs = 260) {
@@ -119,6 +183,223 @@
       setTimeout(() => { osc.stop(); ctx.close(); }, durationMs);
     } catch (_) {}
   }
+
+  function playReadyChime() {
+    playAlertBeep(980, 140);
+    setTimeout(() => playAlertBeep(1240, 190), 170);
+  }
+
+  function startTitleBlink(tag) {
+    if (titleBlinkTimer) return;
+    originalDocTitle = document.title || "HSA";
+    let flip = false;
+    titleBlinkTimer = setInterval(() => {
+      flip = !flip;
+      document.title = flip ? tag : originalDocTitle;
+    }, 800);
+  }
+
+  function stopTitleBlink() {
+    if (!titleBlinkTimer) return;
+    clearInterval(titleBlinkTimer);
+    titleBlinkTimer = null;
+    document.title = originalDocTitle;
+  }
+
+  // --- Read-only API Observer (hook fetch & XHR in page context without modifying requests) ---
+  function handleObservedApiResponse(urlStr, method, status, retryAfterHdr, jsonBody) {
+    const m = String(method || "GET").toUpperCase();
+    const path = String(urlStr || "").split("?")[0];
+
+    // 1. Dynamic registerOpenAt detection from /v1/exam/periods
+    if (m === "GET" && path.endsWith("/v1/exam/periods") && status >= 200 && status < 300 && jsonBody) {
+      const times = [];
+      for (const p of (jsonBody.items || [])) {
+        for (const b of (p.batches || [])) {
+          const ts = Date.parse(b.registerOpenAt || "");
+          if (Number.isFinite(ts)) times.push(ts);
+        }
+      }
+      if (times.length) {
+        dynamicOpenTimesMs = Array.from(new Set(times)).sort((a, b) => a - b);
+        renderPreflightPanel();
+      }
+      return;
+    }
+
+    // 2. Sync active registrations directly from /v1/exam/registrations/me
+    if (m === "GET" && path.endsWith("/v1/exam/registrations/me") && status >= 200 && status < 300 && jsonBody) {
+      const items = (jsonBody.items || []).filter((r) => {
+        const st = String(r.status || "").toUpperCase();
+        return st === "PENDING_PAYMENT" || st === "PAID" || st === "COMPLETED";
+      });
+      knownActiveRegs = items.map((r) => ({
+        slot_code: String(r.slotCode || "").trim(),
+        exam_date: r.examDate || isoToDDMMYYYY(r.eventAt),
+        eventAt: r.eventAt || "",
+        status: r.status || "",
+      }));
+      syncAttemptsToBot(knownActiveRegs);
+      renderPreflightPanel();
+      return;
+    }
+
+    // 3. Observe /v1/me/bootstrap directly
+    if (m === "GET" && path.endsWith("/v1/me/bootstrap")) {
+      if (status === 401) {
+        markSession401();
+      } else if (status >= 200 && status < 300 && jsonBody) {
+        applyBootstrapData(jsonBody);
+      }
+      return;
+    }
+
+    // 4. Observe POST /v1/exam/registrations directly (exact RFC 7807 codes)
+    if (m === "POST" && path.endsWith("/v1/exam/registrations")) {
+      if (status >= 200 && status < 300 && jsonBody) {
+        retryBackoffMs = 1800;
+        retryNotBefore = 0;
+        stopTitleBlink();
+        const code = String(jsonBody.slotCode || "").trim();
+        if (code) {
+          reportSlotStatus(
+            currentTarget && norm(currentTarget.slot_code) === norm(code) ? currentTarget.slot_key : "",
+            code,
+            "registered",
+            "api_post_200",
+            {
+              batch_name: jsonBody.batchName || "",
+              location_name: jsonBody.locationName || "",
+              slot_name: jsonBody.slotName || "",
+              exam_date: jsonBody.examDate || isoToDDMMYYYY(jsonBody.eventAt),
+              payment_deadline: jsonBody.expiresAt || "",
+            }
+          );
+        }
+        return;
+      }
+
+      if (status === 401) {
+        markSession401();
+        return;
+      }
+
+      const code = String((jsonBody && jsonBody.code) || "").toUpperCase();
+      if (status === 429 || status === 503 || code === "REGISTRATION_COOLDOWN") {
+        const raSec = parseInt(retryAfterHdr || "", 10);
+        const waitMs = Number.isFinite(raSec) && raSec > 0 ? raSec * 1000 : retryBackoffMs;
+        retryNotBefore = Date.now() + waitMs;
+        retryBackoffMs = Math.min(retryBackoffMs * 1.5, 10000);
+        setInfo(`⏳ Nghẽn ${status}${code ? ` (${code})` : ""} — chờ ${Math.ceil(waitMs / 1000)}s...`);
+        return;
+      }
+
+      if (code === "EXAM_REGISTRATION_PAUSED") {
+        paused = true;
+        pausedReason = "Hệ thống đang tạm dừng nhận đăng ký!";
+        document.getElementById("hsa-btn-pause").textContent = "▶";
+        playAlertBeep(480, 400);
+        renderBar();
+        return;
+      }
+
+      if (code === "PHONE_NOT_VERIFIED") {
+        webIdentity.phoneVerified = false;
+        playAlertBeep(500, 350);
+        renderBar();
+        renderPreflightPanel();
+        return;
+      }
+
+      if (code === "EXAM_SLOT_FULL" || code === "EXAM_SLOT_NOT_OPEN" || code === "EXAM_DATE_TOO_CLOSE") {
+        lastAutoConfirmedKey = "";
+        if (currentTarget) {
+          reportSlotStatus(currentTarget.slot_key, currentTarget.slot_code, "full", `api_${code.toLowerCase()}`)
+            .then(() => {
+              const pickOther =
+                findButtonByText(document, "chọn ca thi khác") ||
+                findButtonByText(document, "chọn ngày thi khác") ||
+                findButtonByText(document, "chọn ca khác");
+              if (pickOther && !pickOther.disabled) pickOther.click();
+              scheduleDomAssist(0);
+            });
+        }
+        return;
+      }
+
+      if (code === "EXAM_ALREADY_REGISTERED" || code === "EXAM_PERIOD_QUOTA_EXCEEDED") {
+        playAlertBeep(620, 260);
+        setInfo(code === "EXAM_PERIOD_QUOTA_EXCEEDED" ? "⚠️ Đã đủ số lượt đăng ký/kỳ!" : "⚠️ Đã đăng ký ca thi này!");
+        return;
+      }
+    }
+
+    // 5. Generic 429/503 Retry-After awareness on any /v1/exam/* request
+    if (path.includes("/v1/exam/") && (status === 429 || status === 503)) {
+      const raSec = parseInt(retryAfterHdr || "", 10);
+      const waitMs = Number.isFinite(raSec) && raSec > 0 ? raSec * 1000 : retryBackoffMs;
+      retryNotBefore = Date.now() + waitMs;
+      retryBackoffMs = Math.min(retryBackoffMs * 1.5, 10000);
+    } else if (path.includes("/v1/exam/") && status >= 200 && status < 300) {
+      retryBackoffMs = 1800;
+    }
+  }
+
+  function installReadOnlyApiObserver() {
+    try {
+      if (PAGE_WIN.__hsaHelperApiHooked) return;
+      PAGE_WIN.__hsaHelperApiHooked = true;
+
+      const origFetch = PAGE_WIN.fetch;
+      if (typeof origFetch === "function") {
+        PAGE_WIN.fetch = function (input, init) {
+          const urlStr = typeof input === "string" ? input : (input && input.url) || "";
+          const method = (init && init.method) || (input && input.method) || "GET";
+          const prom = origFetch.apply(this, arguments);
+          if (urlStr.includes("/v1/")) {
+            prom.then((resp) => {
+              try {
+                const cloned = resp.clone();
+                const ra = resp.headers.get("retry-after");
+                cloned.json().then(
+                  (data) => handleObservedApiResponse(urlStr, method, resp.status, ra, data),
+                  () => handleObservedApiResponse(urlStr, method, resp.status, ra, null)
+                );
+              } catch (_) {}
+            }).catch(() => {});
+          }
+          return prom;
+        };
+      }
+
+      const origOpen = PAGE_WIN.XMLHttpRequest.prototype.open;
+      const origSend = PAGE_WIN.XMLHttpRequest.prototype.send;
+      PAGE_WIN.XMLHttpRequest.prototype.open = function (method, url) {
+        this.__hsaMethod = method;
+        this.__hsaUrl = typeof url === "string" ? url : String(url || "");
+        return origOpen.apply(this, arguments);
+      };
+      PAGE_WIN.XMLHttpRequest.prototype.send = function () {
+        if (this.__hsaUrl && this.__hsaUrl.includes("/v1/")) {
+          this.addEventListener("load", function () {
+            try {
+              const ra = this.getResponseHeader("retry-after");
+              let parsed = null;
+              if (this.responseType === "" || this.responseType === "text") {
+                try { parsed = JSON.parse(this.responseText || "null"); } catch (_) {}
+              } else if (this.responseType === "json") {
+                parsed = this.response;
+              }
+              handleObservedApiResponse(this.__hsaUrl, this.__hsaMethod, this.status, ra, parsed);
+            } catch (_) {}
+          });
+        }
+        return origSend.apply(this, arguments);
+      };
+    } catch (_) {}
+  }
+
+  installReadOnlyApiObserver();
 
   // --- Styles ---
   const styleEl = document.createElement("style");
@@ -139,6 +420,35 @@
       outline-offset: 3px !important;
       box-shadow: 0 0 0 10px rgba(16, 185, 129, 0.38) !important;
     }
+    .hsa-confirm-summary {
+      background: #ecfdf5;
+      border: 1px solid #10b981;
+      color: #065f46;
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      margin-bottom: 6px;
+      text-align: center;
+      max-width: 560px;
+    }
+    .hsa-confirm-summary.warn {
+      background: #fef2f2;
+      border-color: #ef4444;
+      color: #991b1b;
+    }
+    .hsa-copy-receipt-btn {
+      margin-top: 8px;
+      border: 1px solid #cbd5e1;
+      background: #f8fafc;
+      color: #0f172a;
+      border-radius: 6px;
+      padding: 3px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .hsa-copy-receipt-btn:hover { background: #e2e8f0; }
     #hsa-mini-bar {
       position: fixed;
       right: 10px;
@@ -179,7 +489,7 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      max-width: 210px;
+      max-width: 220px;
       font-weight: 600;
     }
     #hsa-mini-bar .clk {
@@ -202,8 +512,40 @@
     }
     #hsa-mini-bar button.go { background: #10b981; border-color: #10b981; color: #041f15; }
     #hsa-mini-bar button.skip { background: rgba(239,68,68,.2); border-color: rgba(239,68,68,.5); color: #fca5a5; }
+    #hsa-mini-bar button.pf-ok { border-color: #10b981; color: #6ee7b7; }
+    #hsa-mini-bar button.pf-warn { border-color: #f59e0b; background: rgba(245,158,11,.2); color: #fde68a; }
+    #hsa-mini-bar button.auto-on { background: #059669; border-color: #34d399; color: #ecfdf5; box-shadow: 0 0 10px rgba(16,185,129,.45); }
+    #hsa-mini-bar button.auto-off { border-color: #475569; color: #94a3b8; }
+    #hsa-preflight-pop {
+      position: fixed;
+      right: 10px;
+      bottom: 50px;
+      z-index: 99999;
+      width: 310px;
+      max-width: calc(100vw - 20px);
+      background: rgba(15, 23, 42, 0.97);
+      color: #f1f5f9;
+      border: 1px solid #334155;
+      border-radius: 12px;
+      padding: 10px 12px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 12px;
+      display: none;
+    }
+    #hsa-preflight-pop h4 { margin: 0 0 8px; font-size: 12px; color: #93c5fd; display: flex; justify-content: space-between; }
+    #hsa-preflight-pop .row { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; border-bottom: 1px solid rgba(51,65,85,.55); }
+    #hsa-preflight-pop .row:last-of-type { border-bottom: none; }
+    #hsa-preflight-pop .ok { color: #6ee7b7; font-weight: 700; }
+    #hsa-preflight-pop .bad { color: #fca5a5; font-weight: 700; }
+    #hsa-preflight-pop .hint { margin-top: 7px; font-size: 11px; color: #94a3b8; }
   `;
   document.head.appendChild(styleEl);
+
+  // --- Pre-flight Popover ---
+  const preflightPop = document.createElement("div");
+  preflightPop.id = "hsa-preflight-pop";
+  document.body.appendChild(preflightPop);
 
   // --- Ultra-Compact 1-Line Multi-Account Bar ---
   const bar = document.createElement("div");
@@ -213,9 +555,11 @@
     <span class="prof" id="hsa-prof" title="Bấm để đổi mã tài khoản (acc1, acc2, acc3...)">${profileId}</span>
     <span class="info" id="hsa-info">Đang nối bot...</span>
     <span class="clk" id="hsa-clk" title="Double-click để đổi URL bot">--:--:--</span>
+    <button id="hsa-btn-auto" class="${autoConfirm ? "auto-on" : "auto-off"}" title="Bật/tắt tự bấm Xác nhận & nối mạch Ca 1→Ca 2→QR (Alt+A)">${autoConfirm ? "🤖 ON" : "🤖 OFF"}</button>
+    <button id="hsa-btn-pf" class="pf-ok" title="Kiểm tra Pre-flight hồ sơ & phiên">🩺</button>
     <button id="hsa-btn-go" class="go" style="display:none;">🚀 Ca 2</button>
-    <button id="hsa-btn-skip" class="skip" title="Báo hết & đổi ca khác">❌</button>
-    <button id="hsa-btn-pause" title="Tạm dừng / Chạy tiếp">⏸</button>
+    <button id="hsa-btn-skip" class="skip" title="Báo hết & đổi ca khác (Alt+S)">❌</button>
+    <button id="hsa-btn-pause" title="Tạm dừng / Chạy tiếp (Alt+P)">⏸</button>
   `;
   document.body.appendChild(bar);
 
@@ -226,6 +570,64 @@
       el.title = txt;
     }
   }
+
+  function renderPreflightPanel() {
+    const pfBtn = document.getElementById("hsa-btn-pf");
+    const hasCsrf = document.cookie.split(";").some((c) => c.trim().startsWith("hsa_csrf="));
+    const sessionOk = hasCsrf && !sessionExpired401;
+    const phoneOk = webIdentity.phoneVerified !== false;
+    const photosOk = webIdentity.hasAllPhotos !== false && webIdentity.faceBlocking !== true;
+    const readyOk = webIdentity.isReadyToRegister !== false;
+    const allGood = sessionOk && !accountMismatch && phoneOk && photosOk && readyOk;
+
+    if (pfBtn) {
+      pfBtn.className = allGood ? "pf-ok" : "pf-warn";
+      pfBtn.textContent = allGood ? "🩺✓" : "🩺!";
+    }
+    if (!preflightOpen) return;
+
+    const nextOpen = dynamicOpenTimesMs.find((t) => t > getServerNowMs());
+    const nextOpenTxt = nextOpen
+      ? new Date(nextOpen + 7 * 3600 * 1000).toISOString().replace("T", " ").slice(0, 19) + " VN"
+      : "Đã mở / Chưa rõ";
+    const regSummary = knownActiveRegs.length
+      ? knownActiveRegs.map((r) => r.slot_code).join(", ")
+      : "Chưa có (0/2)";
+
+    preflightPop.innerHTML = `
+      <h4><span>Pre-flight Check (${IS_LOCAL_MOCK ? "MOCK" : "LIVE"})</span><span>${webIdentity.candidateCode || "--"}</span></h4>
+      <div class="row"><span>Phiên đăng nhập</span><span class="${sessionOk ? "ok" : "bad"}">${sessionOk ? "✓ Hợp lệ" : (sessionExpired401 ? "✗ 401 Hết phiên" : "✗ Chưa login")}</span></div>
+      <div class="row"><span>Email tài khoản</span><span class="${accountMismatch ? "bad" : "ok"}">${webIdentity.email || "--"}</span></div>
+      <div class="row"><span>Xác thực SĐT</span><span class="${phoneOk ? "ok" : "bad"}">${webIdentity.phoneVerified === null ? "…" : (phoneOk ? "✓ Đã xác thực" : "✗ Chưa xác thực")}</span></div>
+      <div class="row"><span>Ảnh hồ sơ & mặt</span><span class="${photosOk ? "ok" : "bad"}">${webIdentity.hasAllPhotos === null ? "…" : (photosOk ? "✓ Đầy đủ" : (webIdentity.faceBlocking ? "✗ Chặn khuôn mặt" : "✗ Thiếu ảnh"))}</span></div>
+      <div class="row"><span>Đủ ĐK đăng ký</span><span class="${readyOk ? "ok" : "bad"}">${webIdentity.isReadyToRegister === null ? "…" : (readyOk ? "✓ Sẵn sàng" : "✗ Chưa đủ ĐK")}</span></div>
+      <div class="row"><span>Ca đã giữ</span><span>${regSummary}</span></div>
+      <div class="row"><span>Mốc mở cổng kế</span><span>${nextOpenTxt}</span></div>
+      <div class="hint">Phím tắt: Alt+A bật/tắt AUTO · Alt+P tạm dừng · Alt+S đổi ca · Alt+G mở /dang-ky-thi</div>
+    `;
+  }
+
+  document.getElementById("hsa-btn-auto").addEventListener("click", () => {
+    autoConfirm = !autoConfirm;
+    GM_setValue("hsa_bot_auto_confirm", autoConfirm);
+    const btn = document.getElementById("hsa-btn-auto");
+    if (btn) {
+      btn.className = autoConfirm ? "auto-on" : "auto-off";
+      btn.textContent = autoConfirm ? "🤖 ON" : "🤖 OFF";
+    }
+    lastAutoConfirmedKey = "";
+    renderBar();
+    if (autoConfirm && !paused) scheduleDomAssist(0);
+  });
+
+  document.getElementById("hsa-btn-pf").addEventListener("click", () => {
+    preflightOpen = !preflightOpen;
+    preflightPop.style.display = preflightOpen ? "block" : "none";
+    if (preflightOpen) {
+      refreshWebIdentity();
+      renderPreflightPanel();
+    }
+  });
 
   document.getElementById("hsa-prof").addEventListener("click", () => {
     const next = window.prompt(
@@ -240,23 +642,26 @@
       lastRegisteredKey = "";
       lastSyncedSig = "";
       lastHighlightedConfirm = false;
+      stopTitleBlink();
       pollBotTarget();
     }
   });
 
   document.getElementById("hsa-btn-pause").addEventListener("click", () => {
     paused = !paused;
+    if (!paused) pausedReason = "";
     document.getElementById("hsa-btn-pause").textContent = paused ? "▶" : "⏸";
     renderBar();
     if (!paused) scheduleDomAssist();
   });
 
   document.getElementById("hsa-btn-go").addEventListener("click", () => {
-    window.location.href = "https://id.hsa.edu.vn/dang-ky-thi";
+    window.location.href = "/dang-ky-thi";
   });
 
   document.getElementById("hsa-btn-skip").addEventListener("click", () => {
     if (currentTarget) {
+      stopTitleBlink();
       reportSlotStatus(currentTarget.slot_key, currentTarget.slot_code, "full", "user_skip");
     }
   });
@@ -265,29 +670,87 @@
     const next = window.prompt("URL Dashboard Bot local:", apiBase);
     if (next && next.trim()) {
       apiBase = next.trim().replace(/\/+$/, "");
-      GM_setValue("hsa_bot_api_base", apiBase);
+      GM_setValue(API_BASE_KEY, apiBase);
       pollBotTarget();
     }
   });
 
+  window.addEventListener("keydown", (ev) => {
+    if (!ev.altKey || ev.ctrlKey || ev.metaKey) return;
+    const k = String(ev.key || "").toLowerCase();
+    if (k === "a") {
+      ev.preventDefault();
+      document.getElementById("hsa-btn-auto").click();
+    } else if (k === "p") {
+      ev.preventDefault();
+      document.getElementById("hsa-btn-pause").click();
+    } else if (k === "s") {
+      ev.preventDefault();
+      document.getElementById("hsa-btn-skip").click();
+    } else if (k === "g") {
+      ev.preventDefault();
+      window.location.href = "/dang-ky-thi";
+    }
+  });
+
+  function markSession401() {
+    sessionExpired401 = true;
+    webIdentity = {
+      email: "", fullName: "", candidateCode: "",
+      isReadyToRegister: null, phoneVerified: null,
+      hasAllPhotos: null, faceBlocking: null, blockingSections: [],
+      checkedAt: Date.now(),
+    };
+    accountMismatch = false;
+    stopTitleBlink();
+    bar.classList.add("session-drop");
+    if (Date.now() - lastDropBeepAt > 12000) {
+      lastDropBeepAt = Date.now();
+      playAlertBeep(520, 380);
+    }
+    renderBar();
+    renderPreflightPanel();
+  }
+
+  function applyBootstrapData(data) {
+    sessionExpired401 = false;
+    wasLoggedIn = true;
+    const acc = (data && data.account) || {};
+    const prof = (data && data.profile) || {};
+    const docs = (data && data.documents) || {};
+    const pvObj = prof.phoneVerification || {};
+    webIdentity = {
+      email: norm(acc.identity || ""),
+      fullName: String(prof.fullName || "").trim(),
+      candidateCode: String(acc.candidateCode || "").trim(),
+      isReadyToRegister: typeof prof.isReadyToRegister === "boolean" ? prof.isReadyToRegister : null,
+      phoneVerified: prof.contactPhoneVerified === true || pvObj.verified === true
+        ? true
+        : (prof.contactPhoneVerified === false || pvObj.verified === false ? false : null),
+      hasAllPhotos: typeof docs.hasAllPhotos === "boolean" ? docs.hasAllPhotos : null,
+      faceBlocking: Boolean(docs.faceGate && docs.faceGate.blocking),
+      blockingSections: Array.isArray(prof.blockingSections) ? prof.blockingSections : [],
+      checkedAt: Date.now(),
+    };
+    evaluateAccountOwnership();
+    renderBar();
+    renderPreflightPanel();
+  }
+
   function checkSessionHealth() {
     const hasCsrf = document.cookie.split(";").some((c) => c.trim().startsWith("hsa_csrf="));
-    if (hasCsrf) {
+    if (hasCsrf && !sessionExpired401) {
       wasLoggedIn = true;
       if (!accountMismatch) bar.classList.remove("session-drop");
       if (Date.now() - webIdentity.checkedAt > 30000) {
         refreshWebIdentity();
       }
-    } else if (wasLoggedIn) {
-      webIdentity = { email: "", candidateCode: "", isReadyToRegister: null, checkedAt: 0 };
-      accountMismatch = false;
-      bar.classList.add("session-drop");
-      if (Date.now() - lastDropBeepAt > 12000) {
-        lastDropBeepAt = Date.now();
-        playAlertBeep(520, 380);
-      }
+      return true;
     }
-    return hasCsrf;
+    if (!hasCsrf && wasLoggedIn) {
+      markSession401();
+    }
+    return false;
   }
 
   let identityFetchInFlight = false;
@@ -295,21 +758,15 @@
     if (identityFetchInFlight) return;
     identityFetchInFlight = true;
     try {
-      const resp = await fetch("https://api.hsa.edu.vn/v1/me/bootstrap", {
+      const resp = await fetch(hsaApiUrl("/v1/me/bootstrap"), {
         method: "GET",
         credentials: "include",
         headers: { Accept: "application/json" },
       });
-      if (resp.ok) {
-        const data = await resp.json();
-        const acc = (data && data.account) || {};
-        const prof = (data && data.profile) || {};
-        webIdentity = {
-          email: norm(acc.identity || ""),
-          candidateCode: String(acc.candidateCode || "").trim(),
-          isReadyToRegister: typeof prof.isReadyToRegister === "boolean" ? prof.isReadyToRegister : null,
-          checkedAt: Date.now(),
-        };
+      if (resp.status === 401) {
+        markSession401();
+      } else if (resp.ok) {
+        applyBootstrapData(await resp.json());
       } else {
         webIdentity.checkedAt = Date.now();
       }
@@ -317,8 +774,8 @@
       webIdentity.checkedAt = Date.now();
     } finally {
       identityFetchInFlight = false;
-      evaluateAccountOwnership();
       renderBar();
+      renderPreflightPanel();
     }
   }
 
@@ -333,11 +790,12 @@
     if (accountMismatch) {
       bar.classList.add("session-drop");
       clearHighlights();
+      stopTitleBlink();
       if (Date.now() - lastMismatchBeepAt > 15000) {
         lastMismatchBeepAt = Date.now();
         playAlertBeep(440, 420);
       }
-    } else if (wasLoggedIn) {
+    } else if (wasLoggedIn && !sessionExpired401) {
       bar.classList.remove("session-drop");
     }
     return ok;
@@ -347,9 +805,9 @@
     const dot = document.getElementById("hsa-dot");
     const goBtn = document.getElementById("hsa-btn-go");
     const profEl = document.getElementById("hsa-prof");
-    const hasCsrf = checkSessionHealth();
+    const hasSession = checkSessionHealth();
     evaluateAccountOwnership();
-    dot.classList.toggle("ok", botConnected && hasCsrf && !accountMismatch);
+    dot.classList.toggle("ok", botConnected && hasSession && !accountMismatch);
     if (profEl) profEl.textContent = (botData && botData.profile_label) ? botData.profile_label : profileId;
 
     if (!botConnected) {
@@ -357,9 +815,9 @@
       setInfo("Bot local offline");
       return;
     }
-    if (!hasCsrf) {
+    if (!hasSession) {
       goBtn.style.display = "none";
-      setInfo(wasLoggedIn ? "🚨 RỚT PHIÊN! Đăng nhập lại ngay!" : "🔴 Chưa đăng nhập HSA!");
+      setInfo(sessionExpired401 || wasLoggedIn ? "🚨 RỚT PHIÊN! Đăng nhập lại ngay!" : "🔴 Chưa đăng nhập HSA!");
       return;
     }
     if (accountMismatch) {
@@ -367,13 +825,23 @@
       setInfo(`⛔ NHẦM ACC! Web: ${webIdentity.email} ≠ ${profileId} (${botData.expected_email})`);
       return;
     }
+    if (webIdentity.phoneVerified === false) {
+      goBtn.style.display = "none";
+      setInfo("⚠️ Chưa xác thực SĐT — không thể đăng ký!");
+      return;
+    }
+    if (webIdentity.hasAllPhotos === false || webIdentity.faceBlocking === true) {
+      goBtn.style.display = "none";
+      setInfo(webIdentity.faceBlocking ? "⚠️ Hồ sơ bị chặn duyệt khuôn mặt!" : "⚠️ Thiếu ảnh hồ sơ (chân dung / CCCD)!");
+      return;
+    }
     if (webIdentity.isReadyToRegister === false) {
       goBtn.style.display = "none";
-      setInfo("⚠️ Hồ sơ chưa đủ ĐK (cần hoàn thiện hồ sơ / XMSĐT)!");
+      setInfo("⚠️ Hồ sơ chưa đủ ĐK đăng ký!");
       return;
     }
     if (paused) {
-      setInfo("⏸ Đã tạm dừng tự chọn");
+      setInfo(pausedReason ? `⏸ ${pausedReason}` : "⏸ Đã tạm dừng tự chọn");
       return;
     }
 
@@ -407,10 +875,12 @@
       if (currentTarget && currentTarget.slot_key !== prevKey) {
         lastReportedFullKey = "";
         lastHighlightedConfirm = false;
+        lastAutoConfirmedKey = "";
+        stopTitleBlink();
         if (window.location.pathname.startsWith("/dang-ky-thi")) {
           window.dispatchEvent(new Event("focus"));
         }
-        scheduleDomAssist();
+        scheduleDomAssist(0);
       }
       renderBar();
     } catch (_) {
@@ -444,13 +914,31 @@
       botData = res;
       currentTarget = res.target || null;
       lastHighlightedConfirm = false;
+      lastAutoConfirmedKey = "";
+      stopTitleBlink();
       renderBar();
-      if (status === "full") scheduleDomAssist(80);
+      if (status === "full") scheduleDomAssist(0);
     } catch (_) {}
   }
 
-  async function syncFromRegistrationListPage() {
-    if (!window.location.pathname.startsWith("/danh-sach-dang-ky") || !botConnected) return;
+  async function syncAttemptsToBot(activeItems) {
+    if (!botConnected) return;
+    const sig = activeItems.map((x) => `${x.slot_code}:${x.exam_date}`).join("|");
+    if (sig === lastSyncedSig) return;
+    lastSyncedSig = sig;
+    try {
+      const res = await apiRequest("POST", "/api/userscript/sync-attempts", {
+        profile_id: profileId,
+        items: activeItems.map((x) => ({ slot_code: x.slot_code, exam_date: x.exam_date })),
+      });
+      botData = res;
+      currentTarget = res.target || null;
+      renderBar();
+    } catch (_) {}
+  }
+
+  function enhanceRegistrationListPage() {
+    if (!window.location.pathname.startsWith("/danh-sach-dang-ky")) return;
     const cards = Array.from(document.querySelectorAll("[data-slot-code]"));
     if (!cards.length) return;
 
@@ -458,22 +946,78 @@
     for (const card of cards) {
       const code = (card.getAttribute("data-slot-code") || "").trim();
       const txt = norm(card.textContent);
-      if (txt.includes("đã hủy") || txt.includes("đã huỷ") || txt.includes("hết hạn")) continue;
+      const isCancelled = txt.includes("đã hủy") || txt.includes("đã huỷ") || txt.includes("hết hạn");
       const dm = String(card.textContent || "").match(/\b(\d{2}\/\d{2}\/\d{4})\b/);
-      activeItems.push({ slot_code: code, exam_date: dm ? dm[1] : "" });
+      if (!isCancelled) {
+        activeItems.push({ slot_code: code, exam_date: dm ? dm[1] : "" });
+      }
+
+      // Inject 1-click Copy Summary button once per card
+      if (!card.querySelector(".hsa-copy-receipt-btn")) {
+        const body = card.querySelector(".ant-card-body");
+        if (body) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "hsa-copy-receipt-btn";
+          btn.textContent = "📋 Copy tóm tắt";
+          btn.addEventListener("click", () => {
+            const lines = [
+              `Thí sinh: ${webIdentity.fullName || "--"} (${webIdentity.candidateCode || profileId})`,
+              `Mã ca: ${code}`,
+              ...Array.from(card.querySelectorAll(".ant-flex"))
+                .map((row) => row.textContent.replace(/\s+/g, " ").trim())
+                .filter((t) => t.length > 0 && t.length < 180 && !t.includes("Hủy đăng ký") && !t.includes("Copy tóm tắt"))
+                .slice(0, 8),
+            ];
+            navigator.clipboard.writeText(lines.join("\n")).then(() => {
+              btn.textContent = "✅ Đã copy!";
+              setTimeout(() => { btn.textContent = "📋 Copy tóm tắt"; }, 1800);
+            }).catch(() => {});
+          });
+          body.appendChild(btn);
+        }
+      }
     }
-    const sig = activeItems.map((x) => `${x.slot_code}:${x.exam_date}`).join("|");
-    if (sig === lastSyncedSig) return;
-    lastSyncedSig = sig;
-    try {
-      const res = await apiRequest("POST", "/api/userscript/sync-attempts", {
-        profile_id: profileId,
-        items: activeItems,
-      });
-      botData = res;
-      currentTarget = res.target || null;
-      renderBar();
-    } catch (_) {}
+
+    knownActiveRegs = activeItems;
+    syncAttemptsToBot(activeItems);
+    renderPreflightPanel();
+
+    // Auto-flow on /danh-sach-dang-ky when 🤖 AUTO is ON
+    if (autoConfirm && !paused && botConnected) {
+      const doneAll = Boolean(botData && botData.completed_all_attempts);
+      const now = Date.now();
+      // If Attempt 1 done and target for Attempt 2 is ready -> jump straight to /dang-ky-thi!
+      if (!doneAll && currentTarget && now - lastAutoNavAt > 2500) {
+        lastAutoNavAt = now;
+        setInfo("🚀 AUTO: Chuyển sang chọn Ca 2...");
+        window.location.href = "/dang-ky-thi";
+        return;
+      }
+      // If all attempts done and auto-pay-modal flag is set -> open payment & pick V2 VietQR once!
+      if (doneAll && sessionStorage.getItem("hsa_auto_open_pay") === "1") {
+        const v2Btn = document.querySelector('[data-method="V2"]');
+        if (v2Btn && !v2Btn.disabled && now - lastActionAt >= 200) {
+          lastActionAt = now;
+          sessionStorage.removeItem("hsa_auto_open_pay");
+          v2Btn.click();
+          setInfo("💳 AUTO: Đã mở sẵn VietQR — quét mã để thanh toán!");
+          return;
+        }
+        const modalOpen = Boolean(document.querySelector(".ant-modal-content"));
+        if (!modalOpen) {
+          const pendingPayBtn = cards
+            .filter((c) => norm(c.textContent).includes("chờ thanh toán"))
+            .map((c) => findButtonByText(c, "thanh toán"))
+            .find((b) => b && !b.disabled);
+          if (pendingPayBtn && now - lastActionAt >= 250) {
+            lastActionAt = now;
+            pendingPayBtn.click();
+            scheduleDomAssist(80);
+          }
+        }
+      }
+    }
   }
 
   function parseMotModal(modalEl) {
@@ -498,6 +1042,7 @@
     document.querySelectorAll(".hsa-bot-highlight, .hsa-bot-highlight-full, .hsa-bot-confirm-ring").forEach((el) => {
       el.classList.remove("hsa-bot-highlight", "hsa-bot-highlight-full", "hsa-bot-confirm-ring");
     });
+    document.querySelectorAll(".hsa-confirm-summary").forEach((el) => el.remove());
   }
 
   function findButtonByText(container, exactLower) {
@@ -512,50 +1057,30 @@
     const panels = Array.from(document.querySelectorAll(".ant-collapse-item"));
     const now = Date.now();
     for (const panel of panels) {
-      // Stop at the currently active step: in yot(), U(xs.BATCH) keeps downstream steps
-      // (location/slot) collapsed with stale summaries until F() selects the new step.
-      // Only backtrack to panels strictly BEFORE the active step (or any panel when at CONFIRM).
       if (panel.classList.contains("ant-collapse-item-active")) break;
       if (panel.classList.contains("hidden")) continue;
       const header = panel.querySelector(".ant-collapse-header");
       if (!header) continue;
       const hTxt = norm(header.textContent);
-      // Only check panels that have already been chosen (have a "Thay đổi ..." button)
       const chgBtn = Array.from(panel.querySelectorAll("button")).find((b) => textIncludes(b.textContent, "thay đổi"));
       if (!chgBtn) continue;
 
       if (hTxt.includes("kỳ thi") && target.period_name && !textIncludes(hTxt, stripParenCode(target.period_name))) {
-        if (now - lastActionAt >= CLICK_COOLDOWN_MS) {
-          lastActionAt = now;
-          chgBtn.click();
-          scheduleDomAssist(85);
-        }
+        if (now - lastActionAt >= CLICK_COOLDOWN_MS) { lastActionAt = now; chgBtn.click(); scheduleDomAssist(0); }
         return true;
       }
       if (hTxt.includes("đợt thi") && target.batch_name && !textIncludes(hTxt, target.batch_name)) {
-        if (now - lastActionAt >= CLICK_COOLDOWN_MS) {
-          lastActionAt = now;
-          chgBtn.click();
-          scheduleDomAssist(85);
-        }
+        if (now - lastActionAt >= CLICK_COOLDOWN_MS) { lastActionAt = now; chgBtn.click(); scheduleDomAssist(0); }
         return true;
       }
       if (hTxt.includes("địa điểm") && target.location_name && !textIncludes(hTxt, target.location_name)) {
-        if (now - lastActionAt >= CLICK_COOLDOWN_MS) {
-          lastActionAt = now;
-          chgBtn.click();
-          scheduleDomAssist(85);
-        }
+        if (now - lastActionAt >= CLICK_COOLDOWN_MS) { lastActionAt = now; chgBtn.click(); scheduleDomAssist(0); }
         return true;
       }
       if (hTxt.includes("ca thi") && target.slot_name) {
         const slotMatches = textIncludes(hTxt, target.slot_name) && (!target.exam_date || textIncludes(hTxt, target.exam_date));
         if (!slotMatches) {
-          if (now - lastActionAt >= CLICK_COOLDOWN_MS) {
-            lastActionAt = now;
-            chgBtn.click();
-            scheduleDomAssist(85);
-          }
+          if (now - lastActionAt >= CLICK_COOLDOWN_MS) { lastActionAt = now; chgBtn.click(); scheduleDomAssist(0); }
           return true;
         }
       }
@@ -615,13 +1140,13 @@
     if (payNowBtn) {
       const modal = payNowBtn.closest(".ant-modal-content") || payNowBtn.closest('[role="dialog"]');
       if (modal) {
+        stopTitleBlink();
         const parsed = parseMotModal(modal);
-        // Highlight "Để sau" on Attempt 1 so user doesn't trigger payThenLogout before booking Attempt 2!
-        if (botData && botData.attempt_number === 1) {
-          const laterBtn = findButtonByText(modal, "để sau");
-          if (laterBtn) laterBtn.classList.add("hsa-bot-confirm-ring");
-        }
-        // Strictly use parsed.slot_code from modal table — NEVER fall back to currentTarget (prevents 0/2 -> 2/2 double-count!)
+        const now = Date.now();
+        const maxAtt = (botData && botData.max_attempts) || 2;
+        const doneAll = Boolean(botData && botData.completed_all_attempts);
+        const isAttempt1 = !doneAll && ((botData && botData.attempt_number) || 1) < maxAtt;
+
         if (parsed.slot_code) {
           reportSlotStatus(
             currentTarget && norm(currentTarget.slot_code) === norm(parsed.slot_code) ? currentTarget.slot_key : "",
@@ -631,16 +1156,38 @@
             parsed
           );
         }
+
+        const laterBtn = findButtonByText(modal, "để sau");
+        if (isAttempt1) {
+          if (laterBtn) laterBtn.classList.add("hsa-bot-confirm-ring");
+          if (autoConfirm && !paused && laterBtn && !laterBtn.disabled && now - lastActionAt >= 250) {
+            lastActionAt = now;
+            setInfo("🚀 AUTO: Xong Ca 1 — bấm 'Để sau' để chọn Ca 2...");
+            laterBtn.click();
+          } else {
+            setInfo("💡 Ca 1 xong — bấm 'Để sau' để chọn tiếp Ca 2!");
+          }
+        } else if (autoConfirm && !paused && !payNowBtn.disabled && now - lastActionAt >= 250) {
+          lastActionAt = now;
+          sessionStorage.setItem("hsa_auto_open_pay", "1");
+          setInfo("💳 AUTO: Đủ lượt — mở màn hình thanh toán QR...");
+          payNowBtn.click();
+        }
         return true;
       }
     }
 
-    // Strictly query error alerts only (NEVER .ant-alert-warning: yot()'s static "Lưu ý"
-    // warning banner always contains "cách nhau tối thiểu 28 ngày"!).
     const alerts = document.querySelectorAll(".ant-alert-error, .ant-message-error");
     const now = Date.now();
     for (const el of alerts) {
       const txt = String(el.textContent || "");
+      if (txt.includes("tạm dừng nhận đăng ký")) {
+        paused = true;
+        pausedReason = "Hệ thống đang tạm dừng nhận đăng ký!";
+        document.getElementById("hsa-btn-pause").textContent = "▶";
+        renderBar();
+        return true;
+      }
       const isFull = txt.includes("Ca thi đã hết chỗ") || txt.includes("Ca thi này đã hết chỗ");
       const isTooClose = txt.includes("Ngày thi này quá gần") || txt.includes("cách nhau tối thiểu 28 ngày");
       const isNotOpen = txt.includes("Ca thi này hiện chưa mở đăng ký");
@@ -651,7 +1198,6 @@
           ? currentTarget.slot_key
           : "";
         const reason = isTooClose ? "web_date_too_close" : (isNotOpen ? "web_slot_not_open" : "web_slot_full");
-        // Report full only for the offending slot (deduped) — DO NOT block DOM navigation while alert stays mounted!
         if (code && (!currentTarget || norm(currentTarget.slot_code) === norm(code))) {
           reportSlotStatus(key, code, "full", reason);
         }
@@ -662,22 +1208,46 @@
         if (pickOther && !pickOther.disabled && now - lastActionAt >= CLICK_COOLDOWN_MS) {
           lastActionAt = now;
           pickOther.click();
-          scheduleDomAssist(85);
+          scheduleDomAssist(0);
           return true;
         }
-        // Alert M in yot() stays mounted on xs.SLOT until a new slot is chosen -> keep navigating!
       }
     }
 
-    // Auto-click "Thử lại" on transient 503/429 error alerts (rate-limited every 1.8s)
+    // Smart Retry-After / exponential backoff on transient 503/429 "Thử lại" button
     const retryBtn = findButtonByText(document, "thử lại");
-    if (retryBtn && !retryBtn.disabled && now - lastRetryBtnAt >= 1800) {
+    if (retryBtn && !retryBtn.disabled && now >= retryNotBefore && now - lastRetryBtnAt >= retryBackoffMs) {
       lastRetryBtnAt = now;
       retryBtn.click();
-      scheduleDomAssist(250);
+      scheduleDomAssist(300);
       return true;
     }
     return false;
+  }
+
+  function renderConfirmSummaryStrip(confirmBtn, target) {
+    const parent = confirmBtn.parentElement;
+    if (!parent) return;
+    let strip = parent.querySelector(".hsa-confirm-summary");
+    if (!strip) {
+      strip = document.createElement("div");
+      strip.className = "hsa-confirm-summary";
+      parent.insertBefore(strip, confirmBtn);
+    }
+    const gapDays = minGapDaysFromActiveRegs(target.exam_date);
+    const gapWarn = gapDays !== null && gapDays < 28;
+    strip.classList.toggle("warn", gapWarn);
+    const gapTxt = gapDays === null
+      ? "Lượt đầu tiên"
+      : (gapWarn ? `⚠️ Cách ca trước ${gapDays} ngày (< 28 ngày!)` : `Cách ca trước ${gapDays} ngày ✓`);
+    strip.textContent = `Đối chiếu: ${target.batch_name} · ${target.location_name} · ${target.slot_code} (${target.exam_date}) · ${gapTxt}`;
+  }
+
+  function hasInteractiveChallengeOnPage() {
+    return Boolean(
+      document.querySelector('[data-testid="waiting-room-countdown"]') ||
+      document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], .g-recaptcha')
+    );
   }
 
   function inspectAndAssistDom() {
@@ -687,38 +1257,67 @@
       renderBar();
       return;
     }
-    if (window.location.pathname.startsWith("/danh-sach-dang-ky")) {
-      syncFromRegistrationListPage();
+    if (hasInteractiveChallengeOnPage()) {
+      setInfo("🛑 Đang có hàng chờ / xác minh — vui lòng thao tác tay");
       return;
     }
-    if (!window.location.pathname.startsWith("/dang-ky-thi")) return;
+    if (window.location.pathname.startsWith("/danh-sach-dang-ky")) {
+      stopTitleBlink();
+      enhanceRegistrationListPage();
+      return;
+    }
+    if (!window.location.pathname.startsWith("/dang-ky-thi")) {
+      stopTitleBlink();
+      return;
+    }
     if (checkGlobalAlerts()) return;
     if (paused) return;
 
     if (!currentTarget) {
       clearHighlights();
+      stopTitleBlink();
       return;
     }
 
-    // Always verify collapsed earlier steps still match currentTarget (even if already at confirm button!)
     if (checkCollapsedMismatchAndBacktrack(currentTarget)) {
       lastHighlightedConfirm = false;
+      stopTitleBlink();
       return;
     }
 
-    // Final step: scroll & focus "Xác nhận và đăng ký" and STOP so the user clicks confirm!
+    // Final step: highlight + summary strip; if 🤖 AUTO is ON and all 4 safety checks pass, click confirm!
     const confirmBtn = findButtonByText(document, "xác nhận và đăng ký");
     if (confirmBtn) {
+      renderConfirmSummaryStrip(confirmBtn, currentTarget);
+      const gapDays = minGapDaysFromActiveRegs(currentTarget.exam_date);
+      const gapSafe = gapDays === null || gapDays >= 28;
+      const isBusy = confirmBtn.disabled || confirmBtn.classList.contains("ant-btn-loading");
+      const targetKey = currentTarget.slot_key || currentTarget.slot_code;
+      const now = Date.now();
+
+      if (autoConfirm && !isBusy && gapSafe && targetKey &&
+          lastAutoConfirmedKey !== targetKey && now - lastAutoConfirmAt >= 1500) {
+        lastAutoConfirmedKey = targetKey;
+        lastAutoConfirmAt = now;
+        lastActionAt = now;
+        confirmBtn.classList.add("hsa-bot-confirm-ring");
+        setInfo(`🤖 AUTO: Đang xác nhận ${currentTarget.slot_code}...`);
+        confirmBtn.click();
+        return;
+      }
+
       if (!lastHighlightedConfirm) {
-        clearHighlights();
         confirmBtn.classList.add("hsa-bot-confirm-ring");
         confirmBtn.scrollIntoView({ behavior: "auto", block: "center" });
+        playReadyChime();
+        startTitleBlink(`✅ [${profileId}] BẤM XÁC NHẬN · HSA`);
         lastHighlightedConfirm = true;
       }
-      setInfo("✅ Sẵn sàng — Bấm 'Xác nhận và đăng ký'!");
+      setInfo(gapSafe ? "✅ Sẵn sàng — Bấm 'Xác nhận và đăng ký'!" : "⚠️ Vi phạm cách 28 ngày — đã khóa AUTO!");
       return;
     }
     lastHighlightedConfirm = false;
+    stopTitleBlink();
 
     const activePanel = document.querySelector(".ant-collapse-item-active");
     if (!activePanel || isLoadingIn(activePanel)) return;
@@ -734,13 +1333,13 @@
       if (now - lastActionAt >= CLICK_COOLDOWN_MS) {
         if (step === "SLOT") {
           const chgLoc = findChangeButton("thay đổi địa điểm");
-          if (chgLoc) { lastActionAt = now; chgLoc.click(); scheduleDomAssist(85); return; }
+          if (chgLoc) { lastActionAt = now; chgLoc.click(); scheduleDomAssist(0); return; }
         } else if (step === "LOCATION") {
           const chgBatch = findChangeButton("thay đổi đợt");
-          if (chgBatch) { lastActionAt = now; chgBatch.click(); scheduleDomAssist(85); return; }
+          if (chgBatch) { lastActionAt = now; chgBatch.click(); scheduleDomAssist(0); return; }
         } else if (step === "BATCH") {
           const chgPeriod = findChangeButton("thay đổi kỳ");
-          if (chgPeriod) { lastActionAt = now; chgPeriod.click(); scheduleDomAssist(85); return; }
+          if (chgPeriod) { lastActionAt = now; chgPeriod.click(); scheduleDomAssist(0); return; }
         }
       }
       return;
@@ -770,7 +1369,7 @@
     if (!isPressed && !disabled) {
       lastActionAt = now;
       matched.click();
-      scheduleDomAssist(85);
+      scheduleDomAssist(0);
       return;
     }
 
@@ -778,12 +1377,19 @@
     if (nextBtn && !nextBtn.disabled) {
       lastActionAt = now;
       nextBtn.click();
-      scheduleDomAssist(85);
+      scheduleDomAssist(0);
     }
   }
 
-  function scheduleDomAssist(delayMs = 80) {
+  function scheduleDomAssist(delayMs = 16) {
     if (domDebounceTimer) clearTimeout(domDebounceTimer);
+    if (delayMs <= 0 && typeof window.requestAnimationFrame === "function") {
+      domDebounceTimer = setTimeout(() => {
+        domDebounceTimer = null;
+        window.requestAnimationFrame(inspectAndAssistDom);
+      }, 0);
+      return;
+    }
     domDebounceTimer = setTimeout(() => {
       domDebounceTimer = null;
       inspectAndAssistDom();
@@ -798,22 +1404,20 @@
     attributeFilter: ["aria-pressed", "aria-disabled", "class"],
   });
 
+  // Dynamic zero-hour refresh based on registerOpenAt from /v1/exam/periods (no hardcoded date!)
   setInterval(() => {
     const clk = document.getElementById("hsa-clk");
     if (clk) clk.textContent = fmtServerClock();
-    if (!lastZeroHourRefreshed && window.location.pathname.startsWith("/dang-ky-thi")) {
-      const vn = getServerDateVN();
-      if (
-        vn.getUTCFullYear() === 2027 &&
-        vn.getUTCMonth() === 0 &&
-        vn.getUTCDate() === 24 &&
-        vn.getUTCHours() === 8 &&
-        vn.getUTCMinutes() === 0 &&
-        vn.getUTCSeconds() >= 1 &&
-        vn.getUTCSeconds() <= 5
-      ) {
-        lastZeroHourRefreshed = true;
-        window.location.reload();
+    if (!window.location.pathname.startsWith("/dang-ky-thi") || !dynamicOpenTimesMs.length) return;
+    const nowMs = getServerNowMs();
+    for (const openMs of dynamicOpenTimesMs) {
+      const delta = nowMs - openMs;
+      if (delta >= 500 && delta <= 4000 && !triggeredOpenWindows.has(openMs)) {
+        triggeredOpenWindows.add(openMs);
+        // Light React Query refetch first (avoids 3MB full reload during peak spike)
+        window.dispatchEvent(new Event("focus"));
+        scheduleDomAssist(300);
+        setInfo("🔔 Đã tới giờ mở cổng — đang làm mới danh sách đợt thi...");
       }
     }
   }, 250);
