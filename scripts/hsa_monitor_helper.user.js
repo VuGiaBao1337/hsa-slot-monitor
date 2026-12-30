@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HSA Exam Slot Monitor Helper
 // @namespace    https://id.hsa.edu.vn/
-// @version      2.4.0
+// @version      2.4.1
 // @description  Trợ lý Multi-Account cho id.hsa.edu.vn (+ mock local 127.0.0.1:8080) & HSA Slot Monitor: Pre-flight check hồ sơ/SĐT/ảnh/401, chống nhầm acc, nghe phản hồi API read-only, backoff theo Retry-After, chọn bước tốc độ cao (rAF), Auto-Fallback tức thì khi ca đầy, công tắc 🤖 AUTO (kèm 4 chốt an toàn) tự bấm Xác nhận → nối mạch Ca 1 → Ca 2 → mở sẵn VietQR, và copy nhanh biên nhận.
 // @match        https://id.hsa.edu.vn/*
 // @match        http://127.0.0.1:8080/*
@@ -32,6 +32,7 @@
   let apiBase = (GM_getValue(API_BASE_KEY, DEFAULT_API_BASE) || DEFAULT_API_BASE).replace(/\/+$/, "");
   let profileId = (GM_getValue("hsa_bot_profile_id", "acc1") || "acc1").trim().toLowerCase();
   let autoConfirm = Boolean(GM_getValue("hsa_bot_auto_confirm", false));
+  let simStarted = !IS_LOCAL_MOCK; // On local mock, waits until user clicks ▶ Start in ⚙️ Sim settings
   let paused = false;
   let pausedReason = "";
 
@@ -643,7 +644,24 @@
       lastSyncedSig = "";
       lastHighlightedConfirm = false;
       stopTitleBlink();
-      pollBotTarget();
+      if (IS_LOCAL_MOCK) {
+    PAGE_WIN.addEventListener("hsa-sim-state", (ev) => {
+      const started = Boolean(ev && ev.detail && ev.detail.started);
+      simStarted = started;
+      lastAutoConfirmedKey = "";
+      lastHighlightedConfirm = false;
+      renderBar();
+      if (simStarted) {
+        pollBotTarget();
+        scheduleDomAssist(0);
+      } else {
+        clearHighlights();
+        stopTitleBlink();
+      }
+    });
+  }
+
+  pollBotTarget();
     }
   });
 
@@ -671,7 +689,24 @@
     if (next && next.trim()) {
       apiBase = next.trim().replace(/\/+$/, "");
       GM_setValue(API_BASE_KEY, apiBase);
-      pollBotTarget();
+      if (IS_LOCAL_MOCK) {
+    PAGE_WIN.addEventListener("hsa-sim-state", (ev) => {
+      const started = Boolean(ev && ev.detail && ev.detail.started);
+      simStarted = started;
+      lastAutoConfirmedKey = "";
+      lastHighlightedConfirm = false;
+      renderBar();
+      if (simStarted) {
+        pollBotTarget();
+        scheduleDomAssist(0);
+      } else {
+        clearHighlights();
+        stopTitleBlink();
+      }
+    });
+  }
+
+  pollBotTarget();
     }
   });
 
@@ -840,6 +875,11 @@
       setInfo("⚠️ Hồ sơ chưa đủ ĐK đăng ký!");
       return;
     }
+    if (IS_LOCAL_MOCK && !simStarted) {
+      goBtn.style.display = "none";
+      setInfo("⏸ Chờ bấm ▶ Start trong ⚙️ Sim...");
+      return;
+    }
     if (paused) {
       setInfo(pausedReason ? `⏸ ${pausedReason}` : "⏸ Đã tạm dừng tự chọn");
       return;
@@ -870,6 +910,9 @@
       const data = await apiRequest("GET", `/api/userscript/target?profile=${encodeURIComponent(profileId)}`);
       botConnected = true;
       botData = data;
+      if (IS_LOCAL_MOCK && typeof data.sim_started === "boolean") {
+        simStarted = data.sim_started;
+      }
       const prevKey = currentTarget ? currentTarget.slot_key : "";
       currentTarget = data.target || null;
       if (currentTarget && currentTarget.slot_key !== prevKey) {
@@ -877,10 +920,10 @@
         lastHighlightedConfirm = false;
         lastAutoConfirmedKey = "";
         stopTitleBlink();
-        if (window.location.pathname.startsWith("/dang-ky-thi")) {
+        if (window.location.pathname.startsWith("/dang-ky-thi") && simStarted) {
           window.dispatchEvent(new Event("focus"));
         }
-        scheduleDomAssist(0);
+        if (simStarted) scheduleDomAssist(0);
       }
       renderBar();
     } catch (_) {
@@ -1257,6 +1300,12 @@
       renderBar();
       return;
     }
+    if (IS_LOCAL_MOCK && !simStarted) {
+      clearHighlights();
+      stopTitleBlink();
+      renderBar();
+      return;
+    }
     if (hasInteractiveChallengeOnPage()) {
       setInfo("🛑 Đang có hàng chờ / xác minh — vui lòng thao tác tay");
       return;
@@ -1421,6 +1470,23 @@
       }
     }
   }, 250);
+
+  if (IS_LOCAL_MOCK) {
+    PAGE_WIN.addEventListener("hsa-sim-state", (ev) => {
+      const started = Boolean(ev && ev.detail && ev.detail.started);
+      simStarted = started;
+      lastAutoConfirmedKey = "";
+      lastHighlightedConfirm = false;
+      renderBar();
+      if (simStarted) {
+        pollBotTarget();
+        scheduleDomAssist(0);
+      } else {
+        clearHighlights();
+        stopTitleBlink();
+      }
+    });
+  }
 
   pollBotTarget();
   setInterval(pollBotTarget, POLL_MS);
