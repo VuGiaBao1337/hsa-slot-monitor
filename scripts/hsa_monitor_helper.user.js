@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         HSA Exam Slot Monitor Helper
 // @namespace    https://id.hsa.edu.vn/
-// @version      2.4.3
-// @description  Trợ lý Multi-Account cho id.hsa.edu.vn (+ mock local 127.0.0.1:8080) & HSA Slot Monitor: Pre-flight check hồ sơ/SĐT/ảnh/401, chống nhầm acc, nghe phản hồi API read-only, backoff theo Retry-After, chọn bước tốc độ cao (rAF), Auto-Fallback tức thì khi ca đầy, công tắc 🤖 AUTO (kèm 4 chốt an toàn) tự bấm Xác nhận → nối mạch Ca 1 → Ca 2 → mở sẵn VietQR, và copy nhanh biên nhận.
+// @version      2.5.0
+// @description  Trợ lý Multi-Account cho id.hsa.edu.vn (+ mock local 127.0.0.1:8080) & HSA Slot Monitor: chuyển trang SPA 0ms, tự cứu lỗi 503/429 trên Bước 1/3/4, bắt đúng mã lỗi bundle thật (SERVICE_BUSY/RATE_LIMITED/IDEMPOTENCY_IN_PROGRESS) giữ nguyên Idempotency-Key khi Thử lại, tự đánh thức rot() lúc 08:00 bằng SPA re-mount, Pre-flight check, tự refresh phiên 401, rAF turbo & công tắc 🤖 AUTO nối mạch Ca 1 → Ca 2 → VietQR.
 // @match        https://id.hsa.edu.vn/*
 // @match        http://127.0.0.1:8080/*
 // @match        http://localhost:8080/*
@@ -44,6 +44,7 @@
   let lastAutoConfirmedKey = "";
   let lastAutoNavAt = 0;
   let lastRefreshAttemptAt = 0;
+  let lastFocusRefetchAt = 0;
   let staleOpenSince = 0;
   let lastRetryBtnAt = 0;
   let retryBackoffMs = 1800;
@@ -78,6 +79,19 @@
 
   function hsaApiUrl(path) {
     return IS_LOCAL_MOCK ? path : `https://api.hsa.edu.vn${path}`;
+  }
+
+  function navigateSpa(targetPath) {
+    if (window.location.pathname === targetPath) return;
+    // Prefer existing React Router <a> link -> <20ms SPA navigation, keeps all React Query caches!
+    const links = Array.from(document.querySelectorAll(`a[href="${targetPath}"]`));
+    const visibleLink = links.find((a) => a.offsetParent !== null) || links[0];
+    if (visibleLink) {
+      visibleLink.click();
+      scheduleDomAssist(40);
+      return;
+    }
+    window.location.href = targetPath;
   }
 
   function apiRequest(method, path, body = null) {
@@ -288,7 +302,9 @@
       }
 
       const code = String((jsonBody && jsonBody.code) || "").toUpperCase();
-      if (status === 429 || status === 503 || code === "REGISTRATION_COOLDOWN") {
+      if (status === 429 || status === 503 || status === 500 ||
+          code === "REGISTRATION_COOLDOWN" || code === "SERVICE_BUSY" ||
+          code === "RATE_LIMITED" || code === "IDEMPOTENCY_IN_PROGRESS" || code === "INTERNAL_ERROR") {
         const raSec = parseInt(retryAfterHdr || "", 10);
         const waitMs = Number.isFinite(raSec) && raSec > 0 ? raSec * 1000 : retryBackoffMs;
         retryNotBefore = Date.now() + waitMs;
@@ -306,8 +322,11 @@
         return;
       }
 
-      if (code === "PHONE_NOT_VERIFIED") {
-        webIdentity.phoneVerified = false;
+      if (code === "PHONE_NOT_VERIFIED" || code === "PROFILE_PHOTOS_MISSING" ||
+          code === "PROFILE_FACE_NOT_VERIFIED" || code === "IDENTITY_NOT_VERIFIED") {
+        if (code === "PHONE_NOT_VERIFIED") webIdentity.phoneVerified = false;
+        if (code === "PROFILE_PHOTOS_MISSING") webIdentity.hasAllPhotos = false;
+        if (code === "PROFILE_FACE_NOT_VERIFIED") webIdentity.faceBlocking = true;
         playAlertBeep(500, 350);
         renderBar();
         renderPreflightPanel();
@@ -676,7 +695,7 @@
   });
 
   document.getElementById("hsa-btn-go").addEventListener("click", () => {
-    window.location.href = "/dang-ky-thi";
+    navigateSpa("/dang-ky-thi");
   });
 
   document.getElementById("hsa-btn-skip").addEventListener("click", () => {
@@ -726,7 +745,7 @@
       document.getElementById("hsa-btn-skip").click();
     } else if (k === "g") {
       ev.preventDefault();
-      window.location.href = "/dang-ky-thi";
+      navigateSpa("/dang-ky-thi");
     }
   });
 
@@ -1074,8 +1093,8 @@
       if (!doneAll && currentTarget && !modalOpen && now - lastAutoNavAt > 2500) {
         lastAutoNavAt = now;
         const attNum = (botData && botData.attempt_number) || 1;
-        setInfo(`🚀 AUTO: Chuyển sang chọn Ca ${attNum}...`);
-        window.location.href = "/dang-ky-thi";
+        setInfo(`🚀 AUTO: Chuyển SPA sang chọn Ca ${attNum}...`);
+        navigateSpa("/dang-ky-thi");
         return;
       }
       // If all attempts done and auto-pay-modal flag is set -> open payment & pick V2 VietQR once!
@@ -1297,12 +1316,22 @@
       }
     }
 
-    // Smart Retry-After / exponential backoff on transient 503/429 "Thử lại" button
+    // Respect site's [data-testid="busy-countdown"] (OKe cooldown lock on 429/503)
+    const busyCd = document.querySelector('[data-testid="busy-countdown"]');
+    if (busyCd) {
+      setInfo("⏳ Đang đếm ngược hàng chờ nghẽn tải...");
+      return true;
+    }
+
+    // Smart Retry-After / exponential backoff on transient 503/429 "Thử lại" button (preserves Idempotency-Key L.current!)
     const retryBtn = findButtonByText(document, "thử lại");
-    if (retryBtn && !retryBtn.disabled && now >= retryNotBefore && now - lastRetryBtnAt >= retryBackoffMs) {
-      lastRetryBtnAt = now;
-      retryBtn.click();
-      scheduleDomAssist(300);
+    if (retryBtn) {
+      if (!retryBtn.disabled && now >= retryNotBefore && now - lastRetryBtnAt >= retryBackoffMs) {
+        lastRetryBtnAt = now;
+        retryBtn.click();
+        scheduleDomAssist(300);
+      }
+      // Always block clicking "Xác nhận và đăng ký" while "Thử lại" (same Idempotency-Key) is mounted!
       return true;
     }
     return false;
@@ -1386,8 +1415,8 @@
       if (onHome && autoConfirm && !paused && botConnected && simStarted && hasSession &&
           currentTarget && !doneAll && Date.now() - lastAutoNavAt > 2500) {
         lastAutoNavAt = Date.now();
-        setInfo("🚀 AUTO: Đã mở ca — chuyển sang /dang-ky-thi...");
-        window.location.href = "/dang-ky-thi";
+        setInfo("🚀 AUTO: Đã mở ca — chuyển SPA sang /dang-ky-thi...");
+        navigateSpa("/dang-ky-thi");
       }
       return;
     }
@@ -1446,7 +1475,16 @@
     const step = detectActiveStep(activePanel);
     const cards = Array.from(activePanel.querySelectorAll('[role="button"]'));
     if (!cards.length) {
-      if (step === "PERIOD" || step === "BATCH") maybeEscapeStalePeriodsCache("danh sách trống");
+      // got() / aot() / xot() render ONLY <kr error=.../> on 503/429 with NO "Thử lại" button!
+      // Trigger window "focus" (respecting backoff) so React Query (refetchOnWindowFocus:"always") retries in ~2s instead of 15s/never.
+      const panelErr = activePanel.querySelector(".ant-alert-error");
+      const nowMs = Date.now();
+      if (panelErr && nowMs >= retryNotBefore && nowMs - lastFocusRefetchAt >= Math.max(1800, retryBackoffMs)) {
+        lastFocusRefetchAt = nowMs;
+        setInfo(`🔄 Tải lại bước ${step} sau lỗi nghẽn...`);
+        window.dispatchEvent(new Event("focus"));
+      }
+      if (step === "PERIOD" || step === "BATCH") maybeEscapeStalePeriodsCache("danh sách trống / lỗi tải");
       return;
     }
 
@@ -1543,12 +1581,21 @@
     const nowMs = getServerNowMs();
     for (const openMs of dynamicOpenTimesMs) {
       const delta = nowMs - openMs;
-      if (delta >= 500 && delta <= 4000 && !triggeredOpenWindows.has(openMs)) {
+      if (delta >= 100 && delta <= 4000 && !triggeredOpenWindows.has(openMs)) {
         triggeredOpenWindows.add(openMs);
-        // Light React Query refetch first (avoids 3MB full reload during peak spike)
+        // rot() in Step 2 (BATCH) evaluates eZe(batch, Di()) without an internal timer!
+        // Re-mounting Step 2 via "Thay đổi Kỳ thi" wakes rot() in ~30ms (SPA, zero 3MB reload) + triggers availability preload!
+        const activePanel = document.querySelector(".ant-collapse-item-active");
+        const onBatchStep = activePanel && detectActiveStep(activePanel) === "BATCH";
+        const chgPeriod = onBatchStep ? findChangeButton("thay đổi kỳ") : null;
         window.dispatchEvent(new Event("focus"));
-        scheduleDomAssist(300);
-        setInfo("🔔 Đã tới giờ mở cổng — đang làm mới danh sách đợt thi...");
+        if (chgPeriod && !chgPeriod.disabled) {
+          chgPeriod.click();
+          setInfo("🔔 Đúng giờ mở cổng — đánh thức danh sách đợt thi (0ms SPA)!");
+        } else {
+          setInfo("🔔 Đã tới giờ mở cổng — đang làm mới danh sách đợt thi...");
+        }
+        scheduleDomAssist(60);
       }
     }
   }, 250);
