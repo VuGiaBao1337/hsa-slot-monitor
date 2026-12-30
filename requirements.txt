@@ -1,0 +1,11 @@
+# HSA Exam Slot Monitor — Python 3.11+ (Windows PC / macOS / Linux / Termux)
+# Strictly async stack (no `requests` library, no `discord.py` required)
+
+aiohttp>=3.9.5
+fastapi>=0.111.0
+uvicorn>=0.30.0
+python-dotenv>=1.0.1
+Pillow>=10.0.0
+
+# Optional (NOT required — manual Discord /recaptcha flow is primary when auth is needed):
+# playwright>=1.44.0
