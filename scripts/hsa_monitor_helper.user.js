@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HSA Exam Slot Monitor Helper
 // @namespace    https://id.hsa.edu.vn/
-// @version      2.5.0
+// @version      2.5.1
 // @description  Trợ lý Multi-Account cho id.hsa.edu.vn (+ mock local 127.0.0.1:8080) & HSA Slot Monitor: chuyển trang SPA 0ms, tự cứu lỗi 503/429 trên Bước 1/3/4, bắt đúng mã lỗi bundle thật (SERVICE_BUSY/RATE_LIMITED/IDEMPOTENCY_IN_PROGRESS) giữ nguyên Idempotency-Key khi Thử lại, tự đánh thức rot() lúc 08:00 bằng SPA re-mount, Pre-flight check, tự refresh phiên 401, rAF turbo & công tắc 🤖 AUTO nối mạch Ca 1 → Ca 2 → VietQR.
 // @match        https://id.hsa.edu.vn/*
 // @match        http://127.0.0.1:8080/*
@@ -1589,6 +1589,7 @@
         const onBatchStep = activePanel && detectActiveStep(activePanel) === "BATCH";
         const chgPeriod = onBatchStep ? findChangeButton("thay đổi kỳ") : null;
         window.dispatchEvent(new Event("focus"));
+        pollBotTarget();
         if (chgPeriod && !chgPeriod.disabled) {
           chgPeriod.click();
           setInfo("🔔 Đúng giờ mở cổng — đánh thức danh sách đợt thi (0ms SPA)!");
