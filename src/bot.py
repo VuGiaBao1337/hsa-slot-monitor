@@ -2192,8 +2192,9 @@ class HSAMonitorBot:
                 if isinstance(bb, dict)
             )
 
+        effective_now = time.time() + ((self._clock_skew_ms or 0.0) / 1000.0)
         batch_tasks = []
-        batch_meta: list[tuple[str, str, str, str]] = []
+        batch_meta: list[tuple[str, str, str, str, bool]] = []
         for p in periods:
             p_id = _first_non_empty(p, ("id",))
             p_code = _first_non_empty(p, ("code",))
@@ -2210,14 +2211,23 @@ class HSAMonitorBot:
                     _batch_matches_token(b_name, p_label, tok) for tok in union_tokens
                 ):
                     continue
-                batch_meta.append((p_id, p_label, b_id, b_name))
+                # Match live frontend eZe(batch, Di()): only treat batch as open inside [registerOpenAt, registerCloseAt)
+                b_status = _first_non_empty(b, ("status",), default="OPEN").upper()
+                b_open_ts = _parse_iso_timestamp(_first_non_empty(b, ("registerOpenAt",)))
+                b_close_ts = _parse_iso_timestamp(_first_non_empty(b, ("registerCloseAt",)))
+                batch_window_open = (
+                    b_status == "OPEN"
+                    and (b_open_ts is None or effective_now >= b_open_ts)
+                    and (b_close_ts is None or effective_now < b_close_ts)
+                )
+                batch_meta.append((p_id, p_label, b_id, b_name, batch_window_open))
                 batch_tasks.append(self._hsa_get(f"/v1/exam/batches/{b_id}/availability", authenticated=auth_flag))
 
         avail_results = await asyncio.gather(*batch_tasks, return_exceptions=True)
         collected: list[SlotRecord] = []
         partial_errors = 0
 
-        for (p_id, p_label, b_id, b_name), res in zip(batch_meta, avail_results):
+        for (p_id, p_label, b_id, b_name, batch_window_open), res in zip(batch_meta, avail_results):
             if isinstance(res, AuthExpiredError):
                 raise res
             if isinstance(res, Exception):
@@ -2237,11 +2247,14 @@ class HSAMonitorBot:
                 prov_name = self._province_map.get(prov_code, prov_code)
                 for s in (loc.get("slots") if isinstance(loc.get("slots"), list) else []):
                     if isinstance(s, dict):
-                        collected.append(
-                            self._build_v1_slot_record(
-                                p_id, p_label, b_id, b_name, loc_id, loc_name, loc_addr, prov_code, prov_name, show_seat_counts, s
-                            )
+                        rec = self._build_v1_slot_record(
+                            p_id, p_label, b_id, b_name, loc_id, loc_name, loc_addr, prov_code, prov_name, show_seat_counts, s
                         )
+                        if not batch_window_open:
+                            rec.is_available = False
+                            if rec.display_status == "OPEN":
+                                rec.display_status = "NOT_OPEN"
+                        collected.append(rec)
         return collected, partial_errors
 
     def _build_v1_slot_record(
@@ -2467,9 +2480,18 @@ class HSAMonitorBot:
                 continue
 
             now_ts = time.time()
-            turbo, _ = self._check_turbo_window(now_ts)
+            effective_now = now_ts + ((self._clock_skew_ms or 0.0) / 1000.0)
+            turbo, next_open = self._check_turbo_window(effective_now)
             today_info = self.get_today_status(now_ts)
-            if turbo:
+
+            # Detect first 120s right after an opening bell for fast burst cadence
+            in_opening_burst = any(
+                ev.get("turbo") and 0.0 <= (effective_now - ev["open_ts"]) <= 120.0
+                for ev in self._get_upcoming_openings(effective_now)
+            )
+            if in_opening_burst:
+                sleep_sec = random.uniform(5.0, 8.0)
+            elif turbo:
                 if self._last_cdn_s_maxage and self._last_cdn_age is not None:
                     ttl_rem = (self._last_cdn_s_maxage - self._last_cdn_age) + 1.2
                     sleep_sec = max(15.0, min(float(self.config.turbo_max_interval), ttl_rem))
@@ -2479,6 +2501,17 @@ class HSAMonitorBot:
                 sleep_sec = random.uniform(300.0, 480.0)
             else:
                 sleep_sec = random.uniform(self.config.scan_min_interval, self.config.scan_max_interval)
+
+            # Precision wake-up: NEVER sleep past an upcoming turbo opening bell (e.g. 08:00:00.25)!
+            if next_open and next_open.get("turbo"):
+                sec_to_open = next_open["open_ts"] - effective_now
+                if 0.0 < sec_to_open < sleep_sec:
+                    sleep_sec = max(0.25, sec_to_open + 0.25)
+                    logger.info(
+                        "Precision wake armed: sleeping %.2fs to fire right at %s",
+                        sleep_sec, next_open.get("label", "opening"),
+                    )
+
             self._next_scan_at = time.time() + sleep_sec
             await self._wait_interruptible(timeout=sleep_sec)
         logger.info("HSA scan loop stopped")

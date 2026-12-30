@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HSA Exam Slot Monitor Helper
 // @namespace    https://id.hsa.edu.vn/
-// @version      2.5.1
+// @version      2.5.2
 // @description  Trợ lý Multi-Account cho id.hsa.edu.vn (+ mock local 127.0.0.1:8080) & HSA Slot Monitor: chuyển trang SPA 0ms, tự cứu lỗi 503/429 trên Bước 1/3/4, bắt đúng mã lỗi bundle thật (SERVICE_BUSY/RATE_LIMITED/IDEMPOTENCY_IN_PROGRESS) giữ nguyên Idempotency-Key khi Thử lại, tự đánh thức rot() lúc 08:00 bằng SPA re-mount, Pre-flight check, tự refresh phiên 401, rAF turbo & công tắc 🤖 AUTO nối mạch Ca 1 → Ca 2 → VietQR.
 // @match        https://id.hsa.edu.vn/*
 // @match        http://127.0.0.1:8080/*
@@ -989,14 +989,34 @@
     }
   }
 
+  let localSkippedCodes = new Set();
+
   async function reportSlotStatus(slotKey, slotCode, status, reason, extra = {}) {
     if (status === "full" && slotKey && slotKey === lastReportedFullKey) return;
     if (status === "full" && slotKey) lastReportedFullKey = slotKey;
+    if (status === "full" && slotCode) localSkippedCodes.add(norm(slotCode));
     if (status === "registered") {
       const regToken = slotCode || slotKey || String(Date.now());
       if (regToken === lastRegisteredKey) return;
       lastRegisteredKey = regToken;
     }
+
+    // 0ms optimistic fallback from botData.alternatives so we don't wait even 1ms on /report roundtrip!
+    if (status === "full" && botData && Array.isArray(botData.alternatives)) {
+      const nextAlt = botData.alternatives.find((a) => {
+        const ac = norm(a && a.slot_code);
+        return ac && !localSkippedCodes.has(ac) && (!slotKey || a.slot_key !== slotKey);
+      });
+      if (nextAlt) {
+        currentTarget = nextAlt;
+        lastHighlightedConfirm = false;
+        lastAutoConfirmedKey = "";
+        stopTitleBlink();
+        renderBar();
+        scheduleDomAssist(0);
+      }
+    }
+
     try {
       const res = await apiRequest("POST", "/api/userscript/report", {
         profile_id: profileId,
