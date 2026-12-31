@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HSA Exam Slot Monitor Helper
 // @namespace    https://id.hsa.edu.vn/
-// @version      2.5.2
+// @version      2.5.5
 // @description  Trợ lý Multi-Account cho id.hsa.edu.vn (+ mock local 127.0.0.1:8080) & HSA Slot Monitor: chuyển trang SPA 0ms, tự cứu lỗi 503/429 trên Bước 1/3/4, bắt đúng mã lỗi bundle thật (SERVICE_BUSY/RATE_LIMITED/IDEMPOTENCY_IN_PROGRESS) giữ nguyên Idempotency-Key khi Thử lại, tự đánh thức rot() lúc 08:00 bằng SPA re-mount, Pre-flight check, tự refresh phiên 401, rAF turbo & công tắc 🤖 AUTO nối mạch Ca 1 → Ca 2 → VietQR.
 // @match        https://id.hsa.edu.vn/*
 // @match        http://127.0.0.1:8080/*
@@ -962,6 +962,42 @@
     }
   }
 
+  let localSkippedUntil = new Map(); // norm(slot_code) -> expireTsMs
+  let localFullLocUntil = new Map(); // norm(batch|location) -> expireTsMs (when entire location card is FULL!)
+  let reportSeq = 0;
+
+  function locKeyOf(slot) {
+    return slot ? `${norm(slot.batch_name)}|${norm(slot.location_name)}` : "";
+  }
+
+  function isLocallySkipped(slot) {
+    if (!slot) return false;
+    const now = Date.now();
+    const code = norm(slot.slot_code);
+    if (code) {
+      const until = localSkippedUntil.get(code) || 0;
+      if (until > now) return true;
+      if (until) localSkippedUntil.delete(code);
+    }
+    const lk = locKeyOf(slot);
+    if (lk && lk !== "|") {
+      const lUntil = localFullLocUntil.get(lk) || 0;
+      if (lUntil > now) return true;
+      if (lUntil) localFullLocUntil.delete(lk);
+    }
+    return false;
+  }
+
+  function pickNonSkippedTarget(data) {
+    if (!data) return null;
+    if (data.target && !isLocallySkipped(data.target)) return data.target;
+    if (Array.isArray(data.alternatives)) {
+      const alt = data.alternatives.find((a) => a && !isLocallySkipped(a));
+      if (alt) return alt;
+    }
+    return null;
+  }
+
   async function pollBotTarget() {
     try {
       const data = await apiRequest("GET", `/api/userscript/target?profile=${encodeURIComponent(profileId)}`);
@@ -971,7 +1007,7 @@
         simStarted = data.sim_started;
       }
       const prevKey = currentTarget ? currentTarget.slot_key : "";
-      currentTarget = data.target || null;
+      currentTarget = pickNonSkippedTarget(data);
       if (currentTarget && currentTarget.slot_key !== prevKey) {
         lastReportedFullKey = "";
         lastHighlightedConfirm = false;
@@ -989,23 +1025,28 @@
     }
   }
 
-  let localSkippedCodes = new Set();
-
   async function reportSlotStatus(slotKey, slotCode, status, reason, extra = {}) {
     if (status === "full" && slotKey && slotKey === lastReportedFullKey) return;
     if (status === "full" && slotKey) lastReportedFullKey = slotKey;
-    if (status === "full" && slotCode) localSkippedCodes.add(norm(slotCode));
+    const now = Date.now();
+    if (status === "full" && slotCode) localSkippedUntil.set(norm(slotCode), now + 90000);
+    if (status === "full" && reason === "web_location_full" && currentTarget) {
+      const lk = locKeyOf(currentTarget);
+      if (lk && lk !== "|") localFullLocUntil.set(lk, now + 45000);
+    }
     if (status === "registered") {
-      const regToken = slotCode || slotKey || String(Date.now());
+      const regToken = slotCode || slotKey || String(now);
       if (regToken === lastRegisteredKey) return;
       lastRegisteredKey = regToken;
     }
 
-    // 0ms optimistic fallback from botData.alternatives so we don't wait even 1ms on /report roundtrip!
+    const reqTargetSnap = currentTarget ? { ...currentTarget } : null;
+
+    // 0ms optimistic fallback from botData.alternatives (skipping entire full location on web_location_full!)
     if (status === "full" && botData && Array.isArray(botData.alternatives)) {
       const nextAlt = botData.alternatives.find((a) => {
         const ac = norm(a && a.slot_code);
-        return ac && !localSkippedCodes.has(ac) && (!slotKey || a.slot_key !== slotKey);
+        return ac && !isLocallySkipped(a) && (!slotKey || a.slot_key !== slotKey);
       });
       if (nextAlt) {
         currentTarget = nextAlt;
@@ -1017,22 +1058,25 @@
       }
     }
 
+    const mySeq = ++reportSeq;
     try {
       const res = await apiRequest("POST", "/api/userscript/report", {
         profile_id: profileId,
         slot_key: slotKey || "",
         slot_code: slotCode || "",
-        batch_name: extra.batch_name || (currentTarget ? currentTarget.batch_name : ""),
-        exam_date: extra.exam_date || (currentTarget ? currentTarget.exam_date : ""),
-        location_name: extra.location_name || (currentTarget ? currentTarget.location_name : ""),
-        slot_name: extra.slot_name || (currentTarget ? currentTarget.slot_name : ""),
+        batch_name: extra.batch_name || (reqTargetSnap ? reqTargetSnap.batch_name : ""),
+        exam_date: extra.exam_date || (reqTargetSnap ? reqTargetSnap.exam_date : ""),
+        location_name: extra.location_name || (reqTargetSnap ? reqTargetSnap.location_name : ""),
+        slot_name: extra.slot_name || (reqTargetSnap ? reqTargetSnap.slot_name : ""),
         payment_deadline: extra.payment_deadline || "",
         status,
         reason,
         cooldown_seconds: 90,
       });
+      // Ignore stale out-of-order responses from earlier report requests
+      if (mySeq !== reportSeq) return;
       botData = res;
-      currentTarget = res.target || null;
+      currentTarget = pickNonSkippedTarget(res);
       lastHighlightedConfirm = false;
       lastAutoConfirmedKey = "";
       stopTitleBlink();
@@ -1267,7 +1311,9 @@
         const now = Date.now();
         const maxAtt = (botData && botData.max_attempts) || 2;
         const doneAll = Boolean(botData && botData.completed_all_attempts);
-        const isAttempt1 = !doneAll && ((botData && botData.attempt_number) || 1) < maxAtt;
+        // NOTE: api_post_200 updates botData.attempt_number to 2 BEFORE this modal renders after Ca 1!
+        // Therefore, check !doneAll (not attempt_number < maxAtt) so Ca 1 NEVER clicks "Nộp lệ phí ngay" by race!
+        const needsMoreAttempts = !doneAll && knownActiveRegs.length < maxAtt;
 
         if (parsed.slot_code) {
           reportSlotStatus(
@@ -1280,7 +1326,7 @@
         }
 
         const laterBtn = findButtonByText(modal, "để sau");
-        if (isAttempt1) {
+        if (needsMoreAttempts) {
           if (laterBtn) laterBtn.classList.add("hsa-bot-confirm-ring");
           if (autoConfirm && !paused && laterBtn && !laterBtn.disabled && now - lastActionAt >= 250) {
             lastActionAt = now;
