@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         HSA Exam Slot Monitor Helper
 // @namespace    https://id.hsa.edu.vn/
-// @version      2.6.0
-// @description  Trợ lý Multi-Account cho id.hsa.edu.vn (+ mock local 127.0.0.1:8080) & HSA Slot Monitor: SPA 0ms, hồi phục 502/504 HTML & periods lỗi bằng offline→online reconnect, bắt XHR error/timeout (ERR_NETWORK) & tự đồng bộ Ca 1 khi retry dính EXAM_ALREADY_REGISTERED, phân biệt 401 UNAUTHENTICATED (chờ auto-refresh) với SESSION_REVOKED, bảo vệ NOT_YET_OPEN không blacklist nhầm ca đẹp, 0ms alternatives fallback + full-location skip, Pre-flight check, rAF turbo & 🤖 AUTO nối mạch Ca 1 → Ca 2 → VietQR.
+// @version      3.0.0
+// @description  Trợ lý Local-First (Tự chủ 0ms, không cần bot Python lúc mở cổng) + Hybrid Bot cho id.hsa.edu.vn (+ mock local 127.0.0.1:8080): đọc trực tiếp JSON /periods & /availability từ trình duyệt, tự xếp hạng cặp đợt 703+705 / 702+704 & 12 điểm Hà Nội trong <1ms, hồi phục 502/504 HTML bằng offline→online reconnect, bắt ERR_NETWORK & tự đồng bộ Ca 1 khi dính 409, phân biệt 401 refresh vs SESSION_REVOKED, 🤖 AUTO nối mạch Ca 1 → Ca 2 → VietQR.
 // @match        https://id.hsa.edu.vn/*
 // @match        http://127.0.0.1:8080/*
 // @match        http://localhost:8080/*
@@ -12,7 +12,7 @@
 // @grant        unsafeWindow
 // @connect      127.0.0.1
 // @connect      localhost
-// @run-at       document-idle
+// @run-at       document-start
 // ==/UserScript==
 
 (function () {
@@ -29,6 +29,59 @@
   const DOM_FALLBACK_MS = 350;
   const CLICK_COOLDOWN_MS = 20;
 
+  const DEFAULT_LOCAL_CONFIG = {
+    targetPairs: ["703+705", "702+704"],
+    batches: ["703", "705"],
+    locations: [
+      "xuân thủy", "giao thông", "lao động", "tự nhiên",
+      "kinh tế quốc dân", "thăng long", "tài nguyên", "lĩnh nam",
+      "phenikaa", "đại nam", "hòa lạc",
+    ],
+    shifts: ["chiều - thứ bảy", "chiều", "sáng - chủ nhật", "sáng"],
+    maxAttempts: 2,
+    minDaysBetween: 28,
+    expectedEmail: "",
+  };
+
+  function loadLocalConfig() {
+    try {
+      const raw = GM_getValue("hsa_local_filter_v3", "");
+      if (raw) {
+        const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+        if (parsed && typeof parsed === "object") {
+          return {
+            targetPairs: Array.isArray(parsed.targetPairs) ? parsed.targetPairs : [...DEFAULT_LOCAL_CONFIG.targetPairs],
+            batches: Array.isArray(parsed.batches) ? parsed.batches : [...DEFAULT_LOCAL_CONFIG.batches],
+            locations: Array.isArray(parsed.locations) ? parsed.locations : [...DEFAULT_LOCAL_CONFIG.locations],
+            shifts: Array.isArray(parsed.shifts) ? parsed.shifts : [...DEFAULT_LOCAL_CONFIG.shifts],
+            maxAttempts: Math.max(1, Number(parsed.maxAttempts) || 2),
+            minDaysBetween: Math.max(0, Number(parsed.minDaysBetween ?? 28)),
+            expectedEmail: String(parsed.expectedEmail || "").trim(),
+          };
+        }
+      }
+    } catch (_) {}
+    return {
+      targetPairs: [...DEFAULT_LOCAL_CONFIG.targetPairs],
+      batches: [...DEFAULT_LOCAL_CONFIG.batches],
+      locations: [...DEFAULT_LOCAL_CONFIG.locations],
+      shifts: [...DEFAULT_LOCAL_CONFIG.shifts],
+      maxAttempts: DEFAULT_LOCAL_CONFIG.maxAttempts,
+      minDaysBetween: DEFAULT_LOCAL_CONFIG.minDaysBetween,
+      expectedEmail: DEFAULT_LOCAL_CONFIG.expectedEmail,
+    };
+  }
+
+  function saveLocalConfig(cfg) {
+    localConfig = cfg;
+    try { GM_setValue("hsa_local_filter_v3", JSON.stringify(cfg)); } catch (_) {}
+  }
+
+  let runMode = GM_getValue("hsa_run_mode_v3", "local") === "hybrid" ? "hybrid" : "local";
+  let localConfig = loadLocalConfig();
+  let uiMounted = false;
+  let cfgOpen = false;
+
   let apiBase = (GM_getValue(API_BASE_KEY, DEFAULT_API_BASE) || DEFAULT_API_BASE).replace(/\/+$/, "");
   let profileId = (GM_getValue("hsa_bot_profile_id", "acc1") || "acc1").trim().toLowerCase();
   let autoConfirm = GM_getValue("hsa_bot_auto_confirm_v2", true) !== false;
@@ -38,6 +91,13 @@
 
   let botConnected = false;
   let botData = null;
+  let localPlan = null;
+  let observedPeriods = [];          // raw items[] from GET /v1/exam/periods
+  let sawPeriodsRequest = false;
+  let observedAvailByBatch = new Map(); // batchId -> { locations: [...], fetchedAt }
+  let localClockSkewMs = 0;          // serverTime - Date.now() from GET /v1/exam/periods
+  let hasLocalClockSkew = false;
+  let lastSeedAvailFetchAt = new Map(); // batchId -> tsMs (fallback hydrate if mounted late)
   let currentTarget = null;
   let lastActionAt = 0;
   let lastAutoConfirmAt = 0;
@@ -147,9 +207,262 @@
     return String(name || "").replace(/\s*\([^)]*\)\s*$/, "").trim();
   }
 
+  let bar = null;
+  let preflightPop = null;
+  let cfgPop = null;
+  let localSkippedUntil = new Map(); // norm(slot_code) -> expireTsMs
+  let localFullLocUntil = new Map(); // norm(batch|location) -> expireTsMs (when entire location card is FULL!)
+  let reportSeq = 0;
+
+  function locKeyOf(slot) {
+    return slot ? `${norm(slot.batch_name)}|${norm(slot.location_name)}` : "";
+  }
+
+  function isLocallySkipped(slot) {
+    if (!slot) return false;
+    const now = Date.now();
+    const code = norm(slot.slot_code);
+    if (code) {
+      const until = localSkippedUntil.get(code) || 0;
+      if (until > now) return true;
+      if (until) localSkippedUntil.delete(code);
+    }
+    const lk = locKeyOf(slot);
+    if (lk && lk !== "|") {
+      const lUntil = localFullLocUntil.get(lk) || 0;
+      if (lUntil > now) return true;
+      if (lUntil) localFullLocUntil.delete(lk);
+    }
+    return false;
+  }
+
+  function pickNonSkippedTarget(data) {
+    if (!data) return null;
+    if (data.target && !isLocallySkipped(data.target)) return data.target;
+    if (Array.isArray(data.alternatives)) {
+      const alt = data.alternatives.find((a) => a && !isLocallySkipped(a));
+      if (alt) return alt;
+    }
+    return null;
+  }
+
   function getServerNowMs() {
+    if (hasLocalClockSkew) return Date.now() + localClockSkewMs;
     const skew = (botData && typeof botData.clock_skew_ms === "number") ? botData.clock_skew_ms : 0;
     return Date.now() + skew;
+  }
+
+  function isUsingLocalEngine() {
+    return runMode === "local" || !botConnected;
+  }
+
+  function extractBatchCode(raw) {
+    const s = String(raw || "").trim().toUpperCase().replace(/^HSA/, "");
+    const m = s.match(/(?:^|\D)(\d{3})(?:\D|$)/);
+    return m ? m[1] : s;
+  }
+
+  function parsePairsList(pairList) {
+    const out = [];
+    for (const raw of (pairList || [])) {
+      const parts = String(raw || "")
+        .split(/[+,/\-\s]+/)
+        .map((x) => extractBatchCode(x))
+        .filter(Boolean);
+      if (parts.length === 2) out.push([parts[0], parts[1]]);
+    }
+    return out;
+  }
+
+  function computeLocalPlan() {
+    const cfg = localConfig || DEFAULT_LOCAL_CONFIG;
+    const active = (knownActiveRegs || []).filter((r) => r && r.slot_code);
+    const firstPeriod = observedPeriods[0] || null;
+    const maxAtt = Math.max(1, Number((firstPeriod && firstPeriod.maxRegistrationsPerAccount) || cfg.maxAttempts || 2));
+    const minDays = Math.max(0, Number((firstPeriod && firstPeriod.minDaysBetweenExams) ?? cfg.minDaysBetween ?? 28));
+    const doneAll = active.length >= maxAtt;
+    const attNum = Math.min(active.length + 1, maxAtt);
+
+    const base = {
+      source: "local",
+      profile_id: profileId,
+      profile_label: profileId,
+      expected_email: cfg.expectedEmail || "",
+      clock_skew_ms: hasLocalClockSkew ? localClockSkewMs : 0,
+      attempt_number: attNum,
+      max_attempts: maxAtt,
+      completed_all_attempts: doneAll,
+      target: null,
+      alternatives: [],
+    };
+    if (doneAll || !observedPeriods.length) return base;
+
+    const pairs = parsePairsList(cfg.targetPairs);
+    const allowedBatches = (cfg.batches || []).map(extractBatchCode).filter(Boolean);
+    const locNeedles = (cfg.locations || []).map((x) => normLoose(x)).filter(Boolean);
+    const shiftNeedles = (cfg.shifts || []).map((x) => normLoose(x)).filter(Boolean);
+
+    const activeCodes = new Set(active.map((r) => norm(r.slot_code)));
+    const activeBatches = active.map((r) => extractBatchCode(r.batch_code || r.batch_name || r.slot_code)).filter(Boolean);
+    const activeDatesMs = active.map((r) => parseDDMMYYYY(r.exam_date || isoToDDMMYYYY(r.eventAt))).filter(Boolean);
+
+    const partnerBatches = [];
+    if (activeBatches.length && pairs.length) {
+      const b1 = activeBatches[0];
+      for (const [a, b] of pairs) {
+        if (a === b1 && !partnerBatches.includes(b)) partnerBatches.push(b);
+        else if (b === b1 && !partnerBatches.includes(a)) partnerBatches.push(a);
+      }
+    }
+
+    const pairBatchOrder = [];
+    for (const [a, b] of pairs) {
+      if (!pairBatchOrder.includes(a)) pairBatchOrder.push(a);
+      if (!pairBatchOrder.includes(b)) pairBatchOrder.push(b);
+    }
+
+    const serverNow = getServerNowMs();
+    const scoredSlots = [];
+    const unloadedBatches = [];
+
+    for (const p of observedPeriods) {
+      for (const b of (p.batches || [])) {
+        const bStatus = String(b.status || "").toUpperCase();
+        const openMs = Date.parse(b.registerOpenAt || "");
+        const closeMs = Date.parse(b.registerCloseAt || "");
+        const withinWindow =
+          (!Number.isFinite(openMs) || serverNow >= openMs - 50) &&
+          (!Number.isFinite(closeMs) || serverNow <= closeMs);
+        const batchOpen =
+          (bStatus === "OPEN" && withinWindow) ||
+          (bStatus === "NOT_OPEN" && Number.isFinite(openMs) && serverNow >= openMs - 50 && withinWindow);
+        if (!batchOpen) continue;
+
+        const bcode = extractBatchCode(b.code || b.name);
+        let batchRank = -1;
+        if (partnerBatches.length) {
+          if (partnerBatches.includes(bcode)) batchRank = partnerBatches.indexOf(bcode);
+          else if (allowedBatches.includes(bcode)) batchRank = 10 + allowedBatches.indexOf(bcode);
+          else continue;
+        } else if (allowedBatches.length) {
+          if (allowedBatches.includes(bcode)) batchRank = allowedBatches.indexOf(bcode);
+          else if (pairBatchOrder.includes(bcode)) batchRank = 10 + pairBatchOrder.indexOf(bcode);
+          else continue;
+        } else if (pairBatchOrder.length) {
+          if (pairBatchOrder.includes(bcode)) batchRank = pairBatchOrder.indexOf(bcode);
+          else continue;
+        } else {
+          batchRank = 0;
+        }
+
+        const cachedAvail = observedAvailByBatch.get(b.id);
+        if (!cachedAvail) {
+          unloadedBatches.push({ batchRank, bcode, period: p, batch: b });
+          continue;
+        }
+
+        for (const loc of (cachedAvail.locations || [])) {
+          const locHay = normLoose(`${loc.name || ""} ${loc.addressLine || ""}`);
+          let locRank = 0;
+          if (locNeedles.length) {
+            locRank = locNeedles.findIndex((needle) => locHay.includes(needle));
+            if (locRank === -1) continue;
+          }
+
+          for (const slot of (loc.slots || [])) {
+            const sStatus = String(slot.status || "").toUpperCase();
+            if (sStatus !== "OPEN" || slot.hasSeats === false) continue;
+            const sCode = String(slot.code || "").trim();
+            if (!sCode || activeCodes.has(norm(sCode))) continue;
+
+            const examDate = isoToDDMMYYYY(slot.eventAt);
+            const sDayMs = parseDDMMYYYY(examDate);
+            if (sDayMs && activeDatesMs.length) {
+              const tooClose = activeDatesMs.some((ad) => Math.round(Math.abs(sDayMs - ad) / 86400000) < minDays);
+              if (tooClose) continue;
+            }
+
+            const shiftHay = normLoose(slot.name || "");
+            let shiftRank = 0;
+            if (shiftNeedles.length) {
+              shiftRank = shiftNeedles.findIndex((needle) => shiftHay.includes(needle));
+              if (shiftRank === -1) continue;
+            }
+
+            const candidate = {
+              slot_key: `${p.code || ""}:${b.code || bcode}:${loc.id || ""}:${slot.id || sCode}`,
+              period_id: p.id,
+              period_code: p.code || "",
+              period_name: p.name || "",
+              batch_id: b.id,
+              batch_code: b.code || bcode,
+              batch_name: b.name || "",
+              location_id: loc.id || "",
+              location_name: loc.name || "",
+              slot_id: slot.id || "",
+              slot_code: sCode,
+              slot_name: slot.name || "",
+              exam_date: examDate,
+              eventAt: slot.eventAt || "",
+            };
+            if (isLocallySkipped(candidate)) continue;
+            scoredSlots.push({ batchRank, locRank, shiftRank, code: sCode, candidate });
+          }
+        }
+      }
+    }
+
+    scoredSlots.sort((a, b) =>
+      (a.batchRank - b.batchRank) ||
+      (a.locRank - b.locRank) ||
+      (a.shiftRank - b.shiftRank) ||
+      a.code.localeCompare(b.code)
+    );
+    unloadedBatches.sort((a, b) => (a.batchRank - b.batchRank) || a.bcode.localeCompare(b.bcode));
+
+    const ranked = scoredSlots.map((x) => x.candidate);
+    if (unloadedBatches.length && (!scoredSlots.length || unloadedBatches[0].batchRank < scoredSlots[0].batchRank)) {
+      const u = unloadedBatches[0];
+      base.target = {
+        slot_key: `SEED:${u.batch.id}`,
+        period_id: u.period.id,
+        period_code: u.period.code || "",
+        period_name: u.period.name || "",
+        batch_id: u.batch.id,
+        batch_code: u.batch.code || u.bcode,
+        batch_name: u.batch.name || "",
+        location_name: "",
+        slot_code: "",
+        slot_name: "",
+        exam_date: "",
+        _isBatchSeed: true,
+      };
+      base.alternatives = ranked.slice(0, 7);
+      return base;
+    }
+
+    base.target = ranked[0] || null;
+    base.alternatives = ranked.slice(1, 8);
+    return base;
+  }
+
+  function recomputeLocalPlan(triggerDom = true) {
+    localPlan = computeLocalPlan();
+    if (!isUsingLocalEngine()) return;
+    const prevKey = currentTarget ? currentTarget.slot_key : "";
+    botData = localPlan;
+    currentTarget = pickNonSkippedTarget(localPlan);
+    if (currentTarget && currentTarget.slot_key !== prevKey) {
+      lastReportedFullKey = "";
+      lastHighlightedConfirm = false;
+      lastAutoConfirmedKey = "";
+      stopTitleBlink();
+      if (triggerDom && uiMounted && simStarted) scheduleDomAssist(0);
+    }
+    if (uiMounted) {
+      renderBar();
+      renderPreflightPanel();
+    }
   }
 
   function getServerDateVN() {
@@ -225,12 +538,14 @@
 
   function triggerReconnectRefetch() {
     // TanStack Query (Bc) sets refetchOnReconnect:true globally (even for GET /v1/exam/periods where refetchOnWindowFocus is false!)
-    // Toggling offline -> online triggers onlineManager to immediately refetch ALL errored/stale queries without reloading 3MB JS!
+    // Dispatch on PAGE_WIN (unsafeWindow) so it reaches React's onlineManager even inside Tampermonkey's sandbox!
     try {
-      window.dispatchEvent(new Event("offline"));
-      window.dispatchEvent(new Event("online"));
+      PAGE_WIN.dispatchEvent(new Event("offline"));
+      PAGE_WIN.dispatchEvent(new Event("online"));
     } catch (_) {}
-    window.dispatchEvent(new Event("focus"));
+    try {
+      PAGE_WIN.dispatchEvent(new Event("focus"));
+    } catch (_) {}
   }
 
   let regSyncInFlight = false;
@@ -251,13 +566,15 @@
       });
       knownActiveRegs = items.map((r) => ({
         slot_code: String(r.slotCode || "").trim(),
+        batch_code: extractBatchCode(r.batchName || r.batchCode || r.slotCode),
         exam_date: r.examDate || isoToDDMMYYYY(r.eventAt),
         eventAt: r.eventAt || "",
         status: r.status || "",
       }));
+      recomputeLocalPlan(false);
       await syncAttemptsToBot(knownActiveRegs);
       renderPreflightPanel();
-      const maxAtt = (botData && botData.max_attempts) || 2;
+      const maxAtt = (botData && botData.max_attempts) || (localConfig && localConfig.maxAttempts) || 2;
       if (knownActiveRegs.length >= maxAtt) {
         if (navigateIfDone) navigateSpa("/danh-sach-dang-ky");
       } else {
@@ -296,8 +613,18 @@
       return;
     }
 
-    // 1. Dynamic registerOpenAt detection from /v1/exam/periods
+    // 1. Dynamic periods + serverTime clock skew + registerOpenAt detection from /v1/exam/periods
     if (m === "GET" && path.endsWith("/v1/exam/periods") && status >= 200 && status < 300 && jsonBody) {
+      if (jsonBody.serverTime) {
+        const srvMs = Date.parse(jsonBody.serverTime);
+        if (Number.isFinite(srvMs)) {
+          localClockSkewMs = srvMs - Date.now();
+          hasLocalClockSkew = true;
+        }
+      }
+      if (Array.isArray(jsonBody.items)) {
+        observedPeriods = jsonBody.items;
+      }
       const times = [];
       for (const p of (jsonBody.items || [])) {
         for (const b of (p.batches || [])) {
@@ -307,8 +634,19 @@
       }
       if (times.length) {
         dynamicOpenTimesMs = Array.from(new Set(times)).sort((a, b) => a - b);
-        renderPreflightPanel();
       }
+      recomputeLocalPlan(true);
+      return;
+    }
+
+    // 1b. Direct 0ms availability observation from /v1/exam/batches/{batchId}/availability
+    const availMatch = m === "GET" ? path.match(/\/v1\/exam\/batches\/([^/]+)\/availability$/) : null;
+    if (availMatch && status >= 200 && status < 300 && jsonBody && Array.isArray(jsonBody.locations)) {
+      observedAvailByBatch.set(availMatch[1], {
+        locations: jsonBody.locations,
+        fetchedAt: Date.now(),
+      });
+      recomputeLocalPlan(true);
       return;
     }
 
@@ -320,10 +658,12 @@
       });
       knownActiveRegs = items.map((r) => ({
         slot_code: String(r.slotCode || "").trim(),
+        batch_code: extractBatchCode(r.batchName || r.batchCode || r.slotCode),
         exam_date: r.examDate || isoToDDMMYYYY(r.eventAt),
         eventAt: r.eventAt || "",
         status: r.status || "",
       }));
+      recomputeLocalPlan(true);
       syncAttemptsToBot(knownActiveRegs);
       renderPreflightPanel();
       return;
@@ -349,6 +689,17 @@
         stopTitleBlink();
         const code = String(jsonBody.slotCode || "").trim();
         if (code) {
+          // Immediately reflect committed slot in knownActiveRegs for 0ms Ca 1 -> Ca 2 handoff in Local Mode!
+          if (!knownActiveRegs.some((r) => norm(r.slot_code) === norm(code))) {
+            knownActiveRegs = knownActiveRegs.concat([{
+              slot_code: code,
+              batch_code: extractBatchCode(jsonBody.batchName || jsonBody.batchCode || code),
+              exam_date: jsonBody.examDate || isoToDDMMYYYY(jsonBody.eventAt),
+              eventAt: jsonBody.eventAt || "",
+              status: jsonBody.status || "PENDING_PAYMENT",
+            }]);
+          }
+          recomputeLocalPlan(false);
           reportSlotStatus(
             currentTarget && norm(currentTarget.slot_code) === norm(code) ? currentTarget.slot_key : "",
             code,
@@ -417,7 +768,8 @@
       if (code === "EXAM_REGISTRATION_PAUSED") {
         paused = true;
         pausedReason = "Hệ thống đang tạm dừng nhận đăng ký!";
-        document.getElementById("hsa-btn-pause").textContent = "▶";
+        const pBtn = document.getElementById("hsa-btn-pause");
+        if (pBtn) pBtn.textContent = "▶";
         playAlertBeep(480, 400);
         renderBar();
         return;
@@ -484,6 +836,7 @@
           const urlStr = typeof input === "string" ? input : (input && input.url) || "";
           const method = (init && init.method) || (input && input.method) || "GET";
           const prom = origFetch.apply(this, arguments);
+          if (urlStr.includes("/v1/exam/periods")) sawPeriodsRequest = true;
           if (urlStr.includes("/v1/")) {
             prom.then((resp) => {
               try {
@@ -510,6 +863,7 @@
         return origOpen.apply(this, arguments);
       };
       PAGE_WIN.XMLHttpRequest.prototype.send = function () {
+        if (this.__hsaUrl && this.__hsaUrl.includes("/v1/exam/periods")) sawPeriodsRequest = true;
         if (this.__hsaUrl && this.__hsaUrl.includes("/v1/")) {
           this.addEventListener("load", function () {
             try {
@@ -536,9 +890,13 @@
 
   installReadOnlyApiObserver();
 
-  // --- Styles ---
-  const styleEl = document.createElement("style");
-  styleEl.textContent = `
+  // --- Mount UI safely (supports @run-at document-start AND late inline injection) ---
+  function mountUi() {
+    if (uiMounted || !document.body) return;
+    uiMounted = true;
+
+    const styleEl = document.createElement("style");
+    styleEl.textContent = `
     .hsa-bot-highlight {
       outline: 3px solid #10b981 !important;
       outline-offset: 2px !important;
@@ -651,12 +1009,14 @@
     #hsa-mini-bar button.pf-warn { border-color: #f59e0b; background: rgba(245,158,11,.2); color: #fde68a; }
     #hsa-mini-bar button.auto-on { background: #059669; border-color: #34d399; color: #ecfdf5; box-shadow: 0 0 10px rgba(16,185,129,.45); }
     #hsa-mini-bar button.auto-off { border-color: #475569; color: #94a3b8; }
-    #hsa-preflight-pop {
+    #hsa-mini-bar button.mode-local { background: rgba(14,165,233,.2); border-color: #38bdf8; color: #7dd3fc; }
+    #hsa-mini-bar button.mode-hybrid { background: rgba(168,85,247,.2); border-color: #c084fc; color: #e9d5ff; }
+    #hsa-preflight-pop, #hsa-cfg-pop {
       position: fixed;
       right: 10px;
       bottom: 50px;
       z-index: 99999;
-      width: 310px;
+      width: 330px;
       max-width: calc(100vw - 20px);
       background: rgba(15, 23, 42, 0.97);
       color: #f1f5f9;
@@ -668,35 +1028,49 @@
       font-size: 12px;
       display: none;
     }
-    #hsa-preflight-pop h4 { margin: 0 0 8px; font-size: 12px; color: #93c5fd; display: flex; justify-content: space-between; }
+    #hsa-preflight-pop h4, #hsa-cfg-pop h4 { margin: 0 0 8px; font-size: 12px; color: #93c5fd; display: flex; justify-content: space-between; align-items: center; }
     #hsa-preflight-pop .row { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; border-bottom: 1px solid rgba(51,65,85,.55); }
     #hsa-preflight-pop .row:last-of-type { border-bottom: none; }
     #hsa-preflight-pop .ok { color: #6ee7b7; font-weight: 700; }
     #hsa-preflight-pop .bad { color: #fca5a5; font-weight: 700; }
-    #hsa-preflight-pop .hint { margin-top: 7px; font-size: 11px; color: #94a3b8; }
+    #hsa-preflight-pop .hint, #hsa-cfg-pop .hint { margin-top: 7px; font-size: 11px; color: #94a3b8; }
+    #hsa-cfg-pop label { display: block; margin: 6px 0 2px; font-size: 11px; color: #cbd5e1; font-weight: 600; }
+    #hsa-cfg-pop input, #hsa-cfg-pop textarea {
+      width: 100%; box-sizing: border-box; background: #0f172a; color: #f8fafc;
+      border: 1px solid #334155; border-radius: 6px; padding: 5px 7px; font-size: 11px; font-family: inherit;
+    }
+    #hsa-cfg-pop .actions { display: flex; gap: 6px; margin-top: 9px; }
+    #hsa-cfg-pop .actions button { flex: 1; border: 1px solid #334155; background: #1e293b; color: #f8fafc; border-radius: 6px; padding: 5px 8px; font-size: 11px; font-weight: 700; cursor: pointer; }
+    #hsa-cfg-pop .actions button.primary { background: #059669; border-color: #10b981; color: #ecfdf5; }
   `;
-  document.head.appendChild(styleEl);
+    (document.head || document.documentElement).appendChild(styleEl);
 
-  // --- Pre-flight Popover ---
-  const preflightPop = document.createElement("div");
-  preflightPop.id = "hsa-preflight-pop";
-  document.body.appendChild(preflightPop);
+    preflightPop = document.createElement("div");
+    preflightPop.id = "hsa-preflight-pop";
+    document.body.appendChild(preflightPop);
 
-  // --- Ultra-Compact 1-Line Multi-Account Bar ---
-  const bar = document.createElement("div");
-  bar.id = "hsa-mini-bar";
-  bar.innerHTML = `
+    cfgPop = document.createElement("div");
+    cfgPop.id = "hsa-cfg-pop";
+    document.body.appendChild(cfgPop);
+
+    bar = document.createElement("div");
+    bar.id = "hsa-mini-bar";
+    bar.innerHTML = `
     <span class="dot" id="hsa-dot"></span>
     <span class="prof" id="hsa-prof" title="Bấm để đổi mã tài khoản (acc1, acc2, acc3...)">${profileId}</span>
-    <span class="info" id="hsa-info">Đang nối bot...</span>
+    <button id="hsa-btn-mode" class="${runMode === "local" ? "mode-local" : "mode-hybrid"}" title="Đổi chế độ: ⚡ Local (0ms tự chủ, không cần bot) / 🔗 Bot (Hybrid)">${runMode === "local" ? "⚡ Local" : "🔗 Bot"}</button>
+    <span class="info" id="hsa-info">⚡ Sẵn sàng (Local)...</span>
     <span class="clk" id="hsa-clk" title="Double-click để đổi URL bot">--:--:--</span>
     <button id="hsa-btn-auto" class="${autoConfirm ? "auto-on" : "auto-off"}" title="Bật/tắt tự bấm Xác nhận & nối mạch Ca 1→Ca 2→QR (Alt+A)">${autoConfirm ? "🤖 ON" : "🤖 OFF"}</button>
+    <button id="hsa-btn-cfg" title="Cấu hình bộ lọc Local (đợt, điểm Hà Nội, ca đẹp)">⚙️</button>
     <button id="hsa-btn-pf" class="pf-ok" title="Kiểm tra Pre-flight hồ sơ & phiên">🩺</button>
     <button id="hsa-btn-go" class="go" style="display:none;">🚀 Ca 2</button>
     <button id="hsa-btn-skip" class="skip" title="Báo hết & đổi ca khác (Alt+S)">❌</button>
     <button id="hsa-btn-pause" title="Tạm dừng / Chạy tiếp (Alt+P)">⏸</button>
   `;
-  document.body.appendChild(bar);
+    document.body.appendChild(bar);
+    wireUiEvents();
+  }
 
   function setInfo(txt) {
     const el = document.getElementById("hsa-info");
@@ -707,6 +1081,7 @@
   }
 
   function renderPreflightPanel() {
+    if (!uiMounted) return;
     const pfBtn = document.getElementById("hsa-btn-pf");
     const hasCsrf = document.cookie.split(";").some((c) => c.trim().startsWith("hsa_csrf="));
     const sessionOk = hasCsrf && !sessionExpired401;
@@ -719,7 +1094,7 @@
       pfBtn.className = allGood ? "pf-ok" : "pf-warn";
       pfBtn.textContent = allGood ? "🩺✓" : "🩺!";
     }
-    if (!preflightOpen) return;
+    if (!preflightOpen || !preflightPop) return;
 
     const nextOpen = dynamicOpenTimesMs.find((t) => t > getServerNowMs());
     const nextOpenTxt = nextOpen
@@ -728,9 +1103,13 @@
     const regSummary = knownActiveRegs.length
       ? knownActiveRegs.map((r) => r.slot_code).join(", ")
       : "Chưa có (0/2)";
+    const engineTxt = isUsingLocalEngine()
+      ? `⚡ Local 0ms (${observedPeriods.length} kỳ · ${observedAvailByBatch.size} đợt RAM)`
+      : `🔗 Hybrid Bot (${botConnected ? "Online" : "Fallback Local"})`;
 
     preflightPop.innerHTML = `
       <h4><span>Pre-flight Check (${IS_LOCAL_MOCK ? "MOCK" : "LIVE"})</span><span>${webIdentity.candidateCode || "--"}</span></h4>
+      <div class="row"><span>Chế độ săn ca</span><span class="ok">${engineTxt}</span></div>
       <div class="row"><span>Phiên đăng nhập</span><span class="${sessionOk ? "ok" : "bad"}">${sessionOk ? "✓ Hợp lệ" : (sessionExpired401 ? "✗ 401 Hết phiên" : "✗ Chưa login")}</span></div>
       <div class="row"><span>Email tài khoản</span><span class="${accountMismatch ? "bad" : "ok"}">${webIdentity.email || "--"}</span></div>
       <div class="row"><span>Xác thực SĐT</span><span class="${phoneOk ? "ok" : "bad"}">${webIdentity.phoneVerified === null ? "…" : (phoneOk ? "✓ Đã xác thực" : "✗ Chưa xác thực")}</span></div>
@@ -742,107 +1121,166 @@
     `;
   }
 
-  document.getElementById("hsa-btn-auto").addEventListener("click", () => {
-    autoConfirm = !autoConfirm;
-    GM_setValue("hsa_bot_auto_confirm_v2", autoConfirm);
-    const btn = document.getElementById("hsa-btn-auto");
-    if (btn) {
-      btn.className = autoConfirm ? "auto-on" : "auto-off";
-      btn.textContent = autoConfirm ? "🤖 ON" : "🤖 OFF";
-    }
-    lastAutoConfirmedKey = "";
-    renderBar();
-    if (autoConfirm && !paused) scheduleDomAssist(0);
-  });
+  function renderCfgPanel() {
+    if (!uiMounted || !cfgPop || !cfgOpen) return;
+    const c = localConfig || DEFAULT_LOCAL_CONFIG;
+    cfgPop.innerHTML = `
+      <h4><span>⚙️ Bộ lọc Local-First (0ms)</span><span style="color:#6ee7b7">${runMode === "local" ? "⚡ Tự chủ" : "🔗 Hybrid"}</span></h4>
+      <label>Cặp đợt săn 2 ca (cách ≥28 ngày)</label>
+      <input id="hsa-cfg-pairs" value="${(c.targetPairs || []).join(", ")}" placeholder="703+705, 702+704" />
+      <label>Đợt ưu tiên</label>
+      <input id="hsa-cfg-batches" value="${(c.batches || []).join(", ")}" placeholder="703, 705" />
+      <label>Địa điểm ưu tiên (theo thứ tự từ trái sang phải)</label>
+      <textarea id="hsa-cfg-locs" rows="3">${(c.locations || []).join(", ")}</textarea>
+      <label>Ca / Ngày đẹp ưu tiên</label>
+      <input id="hsa-cfg-shifts" value="${(c.shifts || []).join(", ")}" placeholder="chiều - thứ bảy, chiều, sáng - chủ nhật, sáng" />
+      <label>Email dự kiến chống nhầm acc (để trống nếu bỏ qua)</label>
+      <input id="hsa-cfg-email" value="${c.expectedEmail || ""}" placeholder="email@gmail.com" />
+      <div class="actions">
+        <button id="hsa-cfg-save" class="primary">💾 Lưu & Áp dụng</button>
+        <button id="hsa-cfg-reset">↺ Mặc định HN</button>
+        <button id="hsa-cfg-close">✕</button>
+      </div>
+      <div class="hint">Chế độ ⚡ Local đọc thẳng JSON /periods & /availability từ trình duyệt (0ms, không gửi request thừa).</div>
+    `;
+    const splitCsv = (v) => String(v || "").split(",").map((x) => x.trim()).filter(Boolean);
+    document.getElementById("hsa-cfg-save").addEventListener("click", () => {
+      saveLocalConfig({
+        targetPairs: splitCsv(document.getElementById("hsa-cfg-pairs").value),
+        batches: splitCsv(document.getElementById("hsa-cfg-batches").value),
+        locations: splitCsv(document.getElementById("hsa-cfg-locs").value),
+        shifts: splitCsv(document.getElementById("hsa-cfg-shifts").value),
+        maxAttempts: c.maxAttempts || 2,
+        minDaysBetween: c.minDaysBetween ?? 28,
+        expectedEmail: String(document.getElementById("hsa-cfg-email").value || "").trim(),
+      });
+      cfgOpen = false;
+      cfgPop.style.display = "none";
+      recomputeLocalPlan(true);
+    });
+    document.getElementById("hsa-cfg-reset").addEventListener("click", () => {
+      saveLocalConfig({
+        targetPairs: [...DEFAULT_LOCAL_CONFIG.targetPairs],
+        batches: [...DEFAULT_LOCAL_CONFIG.batches],
+        locations: [...DEFAULT_LOCAL_CONFIG.locations],
+        shifts: [...DEFAULT_LOCAL_CONFIG.shifts],
+        maxAttempts: DEFAULT_LOCAL_CONFIG.maxAttempts,
+        minDaysBetween: DEFAULT_LOCAL_CONFIG.minDaysBetween,
+        expectedEmail: "",
+      });
+      renderCfgPanel();
+      recomputeLocalPlan(true);
+    });
+    document.getElementById("hsa-cfg-close").addEventListener("click", () => {
+      cfgOpen = false;
+      cfgPop.style.display = "none";
+    });
+  }
 
-  document.getElementById("hsa-btn-pf").addEventListener("click", () => {
-    preflightOpen = !preflightOpen;
-    preflightPop.style.display = preflightOpen ? "block" : "none";
-    if (preflightOpen) {
-      refreshWebIdentity();
+  function wireUiEvents() {
+    document.getElementById("hsa-btn-mode").addEventListener("click", () => {
+      runMode = runMode === "local" ? "hybrid" : "local";
+      GM_setValue("hsa_run_mode_v3", runMode);
+      const btn = document.getElementById("hsa-btn-mode");
+      if (btn) {
+        btn.className = runMode === "local" ? "mode-local" : "mode-hybrid";
+        btn.textContent = runMode === "local" ? "⚡ Local" : "🔗 Bot";
+      }
+      if (runMode === "local") {
+        botConnected = false;
+        recomputeLocalPlan(true);
+      } else {
+        pollBotTarget();
+      }
+      renderBar();
       renderPreflightPanel();
-    }
-  });
+      if (cfgOpen) renderCfgPanel();
+    });
 
-  document.getElementById("hsa-prof").addEventListener("click", () => {
-    const next = window.prompt(
-      "Nhập mã tài khoản cho cửa sổ trình duyệt này (VD: acc1, acc2, acc3...):\n(Mỗi Chrome Profile lưu riêng 1 mã!)",
-      profileId
-    );
-    if (next && next.trim()) {
-      profileId = next.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "") || "acc1";
-      GM_setValue("hsa_bot_profile_id", profileId);
-      document.getElementById("hsa-prof").textContent = profileId;
-      lastReportedFullKey = "";
-      lastRegisteredKey = "";
-      lastSyncedSig = "";
-      lastHighlightedConfirm = false;
-      stopTitleBlink();
-      if (IS_LOCAL_MOCK) {
-    PAGE_WIN.addEventListener("hsa-sim-state", (ev) => {
-      const started = Boolean(ev && ev.detail && ev.detail.started);
-      simStarted = started;
+    document.getElementById("hsa-btn-cfg").addEventListener("click", () => {
+      cfgOpen = !cfgOpen;
+      if (cfgOpen && preflightOpen) {
+        preflightOpen = false;
+        if (preflightPop) preflightPop.style.display = "none";
+      }
+      if (cfgPop) cfgPop.style.display = cfgOpen ? "block" : "none";
+      if (cfgOpen) renderCfgPanel();
+    });
+
+    document.getElementById("hsa-btn-auto").addEventListener("click", () => {
+      autoConfirm = !autoConfirm;
+      GM_setValue("hsa_bot_auto_confirm_v2", autoConfirm);
+      const btn = document.getElementById("hsa-btn-auto");
+      if (btn) {
+        btn.className = autoConfirm ? "auto-on" : "auto-off";
+        btn.textContent = autoConfirm ? "🤖 ON" : "🤖 OFF";
+      }
       lastAutoConfirmedKey = "";
-      lastHighlightedConfirm = false;
       renderBar();
-      if (simStarted) {
-        pollBotTarget();
-        scheduleDomAssist(0);
-      } else {
-        clearHighlights();
+      if (autoConfirm && !paused) scheduleDomAssist(0);
+    });
+
+    document.getElementById("hsa-btn-pf").addEventListener("click", () => {
+      preflightOpen = !preflightOpen;
+      if (preflightOpen && cfgOpen) {
+        cfgOpen = false;
+        if (cfgPop) cfgPop.style.display = "none";
+      }
+      if (preflightPop) preflightPop.style.display = preflightOpen ? "block" : "none";
+      if (preflightOpen) {
+        refreshWebIdentity();
+        renderPreflightPanel();
+      }
+    });
+
+    document.getElementById("hsa-prof").addEventListener("click", () => {
+      const next = window.prompt(
+        "Nhập mã tài khoản cho cửa sổ trình duyệt này (VD: acc1, acc2, acc3...):\n(Mỗi Chrome Profile lưu riêng 1 mã!)",
+        profileId
+      );
+      if (next && next.trim()) {
+        profileId = next.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "") || "acc1";
+        GM_setValue("hsa_bot_profile_id", profileId);
+        const profEl = document.getElementById("hsa-prof");
+        if (profEl) profEl.textContent = profileId;
+        lastReportedFullKey = "";
+        lastRegisteredKey = "";
+        lastSyncedSig = "";
+        lastHighlightedConfirm = false;
         stopTitleBlink();
+        if (runMode === "hybrid") pollBotTarget();
+        else recomputeLocalPlan(true);
+      }
+    });
+
+    document.getElementById("hsa-btn-pause").addEventListener("click", () => {
+      paused = !paused;
+      if (!paused) pausedReason = "";
+      document.getElementById("hsa-btn-pause").textContent = paused ? "▶" : "⏸";
+      renderBar();
+      if (!paused) scheduleDomAssist();
+    });
+
+    document.getElementById("hsa-btn-go").addEventListener("click", () => {
+      navigateSpa("/dang-ky-thi");
+    });
+
+    document.getElementById("hsa-btn-skip").addEventListener("click", () => {
+      if (currentTarget) {
+        stopTitleBlink();
+        reportSlotStatus(currentTarget.slot_key, currentTarget.slot_code, "full", "user_skip");
+      }
+    });
+
+    document.getElementById("hsa-clk").addEventListener("dblclick", () => {
+      const next = window.prompt("URL Dashboard Bot local (chế độ 🔗 Bot):", apiBase);
+      if (next && next.trim()) {
+        apiBase = next.trim().replace(/\/+$/, "");
+        GM_setValue(API_BASE_KEY, apiBase);
+        if (runMode === "hybrid") pollBotTarget();
       }
     });
   }
-
-  pollBotTarget();
-    }
-  });
-
-  document.getElementById("hsa-btn-pause").addEventListener("click", () => {
-    paused = !paused;
-    if (!paused) pausedReason = "";
-    document.getElementById("hsa-btn-pause").textContent = paused ? "▶" : "⏸";
-    renderBar();
-    if (!paused) scheduleDomAssist();
-  });
-
-  document.getElementById("hsa-btn-go").addEventListener("click", () => {
-    navigateSpa("/dang-ky-thi");
-  });
-
-  document.getElementById("hsa-btn-skip").addEventListener("click", () => {
-    if (currentTarget) {
-      stopTitleBlink();
-      reportSlotStatus(currentTarget.slot_key, currentTarget.slot_code, "full", "user_skip");
-    }
-  });
-
-  document.getElementById("hsa-clk").addEventListener("dblclick", () => {
-    const next = window.prompt("URL Dashboard Bot local:", apiBase);
-    if (next && next.trim()) {
-      apiBase = next.trim().replace(/\/+$/, "");
-      GM_setValue(API_BASE_KEY, apiBase);
-      if (IS_LOCAL_MOCK) {
-    PAGE_WIN.addEventListener("hsa-sim-state", (ev) => {
-      const started = Boolean(ev && ev.detail && ev.detail.started);
-      simStarted = started;
-      lastAutoConfirmedKey = "";
-      lastHighlightedConfirm = false;
-      renderBar();
-      if (simStarted) {
-        pollBotTarget();
-        scheduleDomAssist(0);
-      } else {
-        clearHighlights();
-        stopTitleBlink();
-      }
-    });
-  }
-
-  pollBotTarget();
-    }
-  });
 
   window.addEventListener("keydown", (ev) => {
     if (!ev.altKey || ev.ctrlKey || ev.metaKey) return;
@@ -872,7 +1310,7 @@
     };
     accountMismatch = false;
     stopTitleBlink();
-    bar.classList.add("session-drop");
+    if (bar) bar.classList.add("session-drop");
     if (Date.now() - lastDropBeepAt > 12000) {
       lastDropBeepAt = Date.now();
       playAlertBeep(520, 380);
@@ -910,7 +1348,7 @@
     const hasCsrf = document.cookie.split(";").some((c) => c.trim().startsWith("hsa_csrf="));
     if (hasCsrf && !sessionExpired401) {
       wasLoggedIn = true;
-      if (!accountMismatch) bar.classList.remove("session-drop");
+      if (bar && !accountMismatch) bar.classList.remove("session-drop");
       if (Date.now() - webIdentity.checkedAt > 30000) {
         refreshWebIdentity();
       }
@@ -993,7 +1431,7 @@
     const ok = webIdentity.email === expected;
     accountMismatch = !ok;
     if (accountMismatch) {
-      bar.classList.add("session-drop");
+      if (bar) bar.classList.add("session-drop");
       clearHighlights();
       stopTitleBlink();
       if (Date.now() - lastMismatchBeepAt > 15000) {
@@ -1001,52 +1439,50 @@
         playAlertBeep(440, 420);
       }
     } else if (wasLoggedIn && !sessionExpired401) {
-      bar.classList.remove("session-drop");
+      if (bar) bar.classList.remove("session-drop");
     }
     return ok;
   }
 
   function renderBar() {
+    if (!uiMounted) return;
     const dot = document.getElementById("hsa-dot");
     const goBtn = document.getElementById("hsa-btn-go");
     const profEl = document.getElementById("hsa-prof");
     const hasSession = checkSessionHealth();
     evaluateAccountOwnership();
-    dot.classList.toggle("ok", botConnected && hasSession && !accountMismatch);
+    const localActive = isUsingLocalEngine();
+    const engineOk = localActive || botConnected;
+    if (dot) dot.classList.toggle("ok", engineOk && hasSession && !accountMismatch);
     if (profEl) profEl.textContent = (botData && botData.profile_label) ? botData.profile_label : profileId;
 
-    if (!botConnected) {
-      goBtn.style.display = "none";
-      setInfo("Bot local offline");
-      return;
-    }
     if (!hasSession) {
-      goBtn.style.display = "none";
+      if (goBtn) goBtn.style.display = "none";
       setInfo(sessionExpired401 || wasLoggedIn ? "🚨 RỚT PHIÊN! Đăng nhập lại ngay!" : "🔴 Chưa đăng nhập HSA!");
       return;
     }
     if (accountMismatch) {
-      goBtn.style.display = "none";
-      setInfo(`⛔ NHẦM ACC! Web: ${webIdentity.email} ≠ ${profileId} (${botData.expected_email})`);
+      if (goBtn) goBtn.style.display = "none";
+      setInfo(`⛔ NHẦM ACC! Web: ${webIdentity.email} ≠ ${profileId} (${(botData && botData.expected_email) || ""})`);
       return;
     }
     if (webIdentity.phoneVerified === false) {
-      goBtn.style.display = "none";
+      if (goBtn) goBtn.style.display = "none";
       setInfo("⚠️ Chưa xác thực SĐT — không thể đăng ký!");
       return;
     }
     if (webIdentity.hasAllPhotos === false || webIdentity.faceBlocking === true) {
-      goBtn.style.display = "none";
+      if (goBtn) goBtn.style.display = "none";
       setInfo(webIdentity.faceBlocking ? "⚠️ Hồ sơ bị chặn duyệt khuôn mặt!" : "⚠️ Thiếu ảnh hồ sơ (chân dung / CCCD)!");
       return;
     }
     if (webIdentity.isReadyToRegister === false) {
-      goBtn.style.display = "none";
+      if (goBtn) goBtn.style.display = "none";
       setInfo("⚠️ Hồ sơ chưa đủ ĐK đăng ký!");
       return;
     }
     if (IS_LOCAL_MOCK && !simStarted) {
-      goBtn.style.display = "none";
+      if (goBtn) goBtn.style.display = "none";
       setInfo("⏸ Chờ bấm ▶ Start trong ⚙️ Sim...");
       return;
     }
@@ -1055,63 +1491,37 @@
       return;
     }
 
-    const attNum = (botData && botData.attempt_number) || 1;
-    const maxAtt = (botData && botData.max_attempts) || 2;
-    const doneAll = Boolean(botData && botData.completed_all_attempts);
+    const attNum = (botData && botData.attempt_number) || Math.min(knownActiveRegs.length + 1, localConfig.maxAttempts || 2);
+    const maxAtt = (botData && botData.max_attempts) || localConfig.maxAttempts || 2;
+    const doneAll = Boolean(botData && botData.completed_all_attempts) || knownActiveRegs.length >= maxAtt;
     const onRegPage = window.location.pathname.startsWith("/dang-ky-thi");
+    const tag = localActive ? "⚡" : "🔗";
 
     if (doneAll) {
-      goBtn.style.display = "none";
+      if (goBtn) goBtn.style.display = "none";
       setInfo(`🎉 Xong đủ ${maxAtt}/${maxAtt} ca!`);
       return;
     }
 
-    goBtn.style.display = (!onRegPage && currentTarget) ? "inline-block" : "none";
+    if (goBtn) goBtn.style.display = (!onRegPage && currentTarget) ? "inline-block" : "none";
     if (currentTarget) {
-      goBtn.textContent = `🚀 Ca ${attNum}/${maxAtt}`;
-      setInfo(`Ca ${attNum}/${maxAtt}: ${currentTarget.batch_name} · ${currentTarget.location_name} (${currentTarget.slot_name})`);
+      if (goBtn) goBtn.textContent = `🚀 Ca ${attNum}/${maxAtt}`;
+      if (currentTarget._isBatchSeed) {
+        setInfo(`${tag} Ca ${attNum}/${maxAtt}: Đang mở ${currentTarget.batch_name}...`);
+      } else {
+        setInfo(`${tag} Ca ${attNum}/${maxAtt}: ${currentTarget.batch_name} · ${currentTarget.location_name} (${currentTarget.slot_name})`);
+      }
     } else {
-      setInfo(`Ca ${attNum}/${maxAtt}: Đang chờ ca trống...`);
+      setInfo(`${tag} Ca ${attNum}/${maxAtt}: Đang chờ giờ mở / ca trống...`);
     }
-  }
-
-  let localSkippedUntil = new Map(); // norm(slot_code) -> expireTsMs
-  let localFullLocUntil = new Map(); // norm(batch|location) -> expireTsMs (when entire location card is FULL!)
-  let reportSeq = 0;
-
-  function locKeyOf(slot) {
-    return slot ? `${norm(slot.batch_name)}|${norm(slot.location_name)}` : "";
-  }
-
-  function isLocallySkipped(slot) {
-    if (!slot) return false;
-    const now = Date.now();
-    const code = norm(slot.slot_code);
-    if (code) {
-      const until = localSkippedUntil.get(code) || 0;
-      if (until > now) return true;
-      if (until) localSkippedUntil.delete(code);
-    }
-    const lk = locKeyOf(slot);
-    if (lk && lk !== "|") {
-      const lUntil = localFullLocUntil.get(lk) || 0;
-      if (lUntil > now) return true;
-      if (lUntil) localFullLocUntil.delete(lk);
-    }
-    return false;
-  }
-
-  function pickNonSkippedTarget(data) {
-    if (!data) return null;
-    if (data.target && !isLocallySkipped(data.target)) return data.target;
-    if (Array.isArray(data.alternatives)) {
-      const alt = data.alternatives.find((a) => a && !isLocallySkipped(a));
-      if (alt) return alt;
-    }
-    return null;
   }
 
   async function pollBotTarget() {
+    if (runMode === "local") {
+      botConnected = false;
+      recomputeLocalPlan(false);
+      return;
+    }
     try {
       const data = await apiRequest("GET", `/api/userscript/target?profile=${encodeURIComponent(profileId)}`);
       botConnected = true;
@@ -1134,7 +1544,8 @@
       renderBar();
     } catch (_) {
       botConnected = false;
-      renderBar();
+      // Seamless automatic fallback to Local Engine if Python bot is offline!
+      recomputeLocalPlan(false);
     }
   }
 
@@ -1155,7 +1566,14 @@
 
     const reqTargetSnap = currentTarget ? { ...currentTarget } : null;
 
-    // 0ms optimistic fallback from botData.alternatives (skipping entire full location on web_location_full!)
+    // Local-First 0ms instant recompute (picks next slot or next eligible batch in <1ms without any network roundtrip!)
+    if (isUsingLocalEngine()) {
+      recomputeLocalPlan(status === "full");
+      if (status === "full") scheduleDomAssist(0);
+      return;
+    }
+
+    // Hybrid mode: 0ms optimistic fallback from botData.alternatives while reporting to bot in background
     if (status === "full" && botData && Array.isArray(botData.alternatives)) {
       const nextAlt = botData.alternatives.find((a) => {
         const ac = norm(a && a.slot_code);
@@ -1195,7 +1613,9 @@
       stopTitleBlink();
       renderBar();
       if (status === "full") scheduleDomAssist(0);
-    } catch (_) {}
+    } catch (_) {
+      recomputeLocalPlan(status === "full");
+    }
   }
 
   async function syncAttemptsToBot(activeItems) {
@@ -1225,7 +1645,11 @@
       const isCancelled = txt.includes("đã hủy") || txt.includes("đã huỷ") || txt.includes("hết hạn");
       const dm = String(card.textContent || "").match(/\b(\d{2}\/\d{2}\/\d{4})\b/);
       if (!isCancelled) {
-        activeItems.push({ slot_code: code, exam_date: dm ? dm[1] : "" });
+        activeItems.push({
+          slot_code: code,
+          batch_code: extractBatchCode(code),
+          exam_date: dm ? dm[1] : "",
+        });
       }
 
       // Inject 1-click Copy Summary button once per card
@@ -1257,12 +1681,13 @@
 
     if (cards.length) {
       knownActiveRegs = activeItems;
+      recomputeLocalPlan(false);
       syncAttemptsToBot(activeItems);
       renderPreflightPanel();
     }
 
     // Auto-flow on /danh-sach-dang-ky when 🤖 AUTO is ON
-    if (autoConfirm && !paused && botConnected && simStarted) {
+    if (autoConfirm && !paused && simStarted) {
       const doneAll = Boolean(botData && botData.completed_all_attempts);
       const modalOpen = Boolean(document.querySelector(".ant-modal-content"));
       const now = Date.now();
@@ -1569,6 +1994,7 @@
   }
 
   function inspectAndAssistDom() {
+    if (!uiMounted) return;
     checkSessionHealth();
     if (!evaluateAccountOwnership()) {
       clearHighlights();
@@ -1596,7 +2022,7 @@
       const onHome = window.location.pathname === "/" || window.location.pathname === "";
       const doneAll = Boolean(botData && botData.completed_all_attempts);
       const hasSession = checkSessionHealth();
-      if (onHome && autoConfirm && !paused && botConnected && simStarted && hasSession &&
+      if (onHome && autoConfirm && !paused && simStarted && hasSession &&
           currentTarget && !doneAll && Date.now() - lastAutoNavAt > 2500) {
         lastAutoNavAt = Date.now();
         setInfo("🚀 AUTO: Đã mở ca — chuyển SPA sang /dang-ky-thi...");
@@ -1606,6 +2032,21 @@
     }
     if (checkGlobalAlerts()) return;
     if (paused) return;
+
+    // Recover errored /v1/exam/periods or /availability panels EVEN BEFORE currentTarget exists (critical in Local Mode!)
+    // Note: Exclude .ant-collapse-header which itself carries role="button" in Ant Design Collapse!
+    const prePanel = document.querySelector(".ant-collapse-item-active");
+    if (prePanel && !isLoadingIn(prePanel)) {
+      const preCards = prePanel.querySelectorAll('.ant-collapse-content [role="button"]');
+      const preErr = prePanel.querySelector(".ant-alert-error");
+      const nowMs = Date.now();
+      if (!preCards.length && preErr && nowMs >= retryNotBefore && nowMs - lastFocusRefetchAt >= Math.max(1500, retryBackoffMs)) {
+        lastFocusRefetchAt = nowMs;
+        setInfo(`🔄 Hồi phục bước ${detectActiveStep(prePanel)} sau lỗi nghẽn (0ms SPA)...`);
+        triggerReconnectRefetch();
+        return;
+      }
+    }
 
     if (!currentTarget) {
       clearHighlights();
@@ -1621,7 +2062,7 @@
 
     // Final step: highlight + summary strip; if 🤖 AUTO is ON and all 4 safety checks pass, click confirm!
     const confirmBtn = findButtonByText(document, "xác nhận và đăng ký");
-    if (confirmBtn) {
+    if (confirmBtn && !currentTarget._isBatchSeed) {
       renderConfirmSummaryStrip(confirmBtn, currentTarget);
       const gapDays = minGapDaysFromActiveRegs(currentTarget.exam_date);
       const gapSafe = gapDays === null || gapDays >= 28;
@@ -1662,7 +2103,21 @@
     if (!activePanel || isLoadingIn(activePanel)) return;
 
     const step = detectActiveStep(activePanel);
-    const cards = Array.from(activePanel.querySelectorAll('[role="button"]'));
+    if (currentTarget._isBatchSeed && (step === "LOCATION" || step === "SLOT")) {
+      // Availability JSON is either still in flight or loaded before our hook; hydrate once if needed
+      const bid = currentTarget.batch_id;
+      const lastTry = lastSeedAvailFetchAt.get(bid) || 0;
+      if (bid && Date.now() - lastTry > 2500) {
+        lastSeedAvailFetchAt.set(bid, Date.now());
+        fetch(hsaApiUrl(`/v1/exam/batches/${encodeURIComponent(bid)}/availability`), {
+          method: "GET",
+          credentials: "include",
+          headers: { Accept: "application/json" },
+        }).catch(() => {});
+      }
+      return;
+    }
+    const cards = Array.from(activePanel.querySelectorAll('.ant-collapse-content [role="button"]'));
     if (!cards.length) {
       // got() / aot() / xot() render ONLY <kr error=.../> on 503/502/504/429 with NO "Thử lại" button!
       // Trigger offline->online reconnect refetch so TanStack Query retries BOTH periods AND availability without 3MB reload!
@@ -1740,6 +2195,7 @@
   }
 
   function scheduleDomAssist(delayMs = 16) {
+    if (!uiMounted) return;
     if (domDebounceTimer) clearTimeout(domDebounceTimer);
     if (delayMs <= 0 && typeof window.requestAnimationFrame === "function") {
       domDebounceTimer = setTimeout(() => {
@@ -1754,60 +2210,96 @@
     }, delayMs);
   }
 
-  const observer = new MutationObserver(() => scheduleDomAssist());
-  observer.observe(document.body, {
-    childList: true,
-    subtree: true,
-    attributes: true,
-    attributeFilter: ["aria-pressed", "aria-disabled", "class"],
-  });
-
-  // Dynamic zero-hour refresh based on registerOpenAt from /v1/exam/periods (no hardcoded date!)
-  setInterval(() => {
-    const clk = document.getElementById("hsa-clk");
-    if (clk) clk.textContent = fmtServerClock();
-    if (!window.location.pathname.startsWith("/dang-ky-thi") || !dynamicOpenTimesMs.length) return;
-    const nowMs = getServerNowMs();
-    for (const openMs of dynamicOpenTimesMs) {
-      const delta = nowMs - openMs;
-      if (delta >= 100 && delta <= 4000 && !triggeredOpenWindows.has(openMs)) {
-        triggeredOpenWindows.add(openMs);
-        // rot() in Step 2 (BATCH) evaluates eZe(batch, Di()) without an internal timer!
-        // Re-mounting Step 2 via "Thay đổi Kỳ thi" wakes rot() in ~30ms (SPA, zero 3MB reload) + triggers availability preload!
-        const activePanel = document.querySelector(".ant-collapse-item-active");
-        const onBatchStep = activePanel && detectActiveStep(activePanel) === "BATCH";
-        const chgPeriod = onBatchStep ? findChangeButton("thay đổi kỳ") : null;
-        window.dispatchEvent(new Event("focus"));
-        pollBotTarget();
-        if (chgPeriod && !chgPeriod.disabled) {
-          chgPeriod.click();
-          setInfo("🔔 Đúng giờ mở cổng — đánh thức danh sách đợt thi (0ms SPA)!");
-        } else {
-          setInfo("🔔 Đã tới giờ mở cổng — đang làm mới danh sách đợt thi...");
-        }
-        scheduleDomAssist(60);
-      }
-    }
-  }, 250);
-
-  if (IS_LOCAL_MOCK) {
-    PAGE_WIN.addEventListener("hsa-sim-state", (ev) => {
-      const started = Boolean(ev && ev.detail && ev.detail.started);
-      simStarted = started;
-      lastAutoConfirmedKey = "";
-      lastHighlightedConfirm = false;
-      renderBar();
-      if (simStarted) {
-        pollBotTarget();
-        scheduleDomAssist(0);
-      } else {
-        clearHighlights();
-        stopTitleBlink();
-      }
+  function startAssistant() {
+    mountUi();
+    const observer = new MutationObserver(() => scheduleDomAssist());
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["aria-pressed", "aria-disabled", "class"],
     });
+
+    // Dynamic zero-hour refresh based on registerOpenAt from /v1/exam/periods (no hardcoded date!)
+    setInterval(() => {
+      const clk = document.getElementById("hsa-clk");
+      if (clk) clk.textContent = fmtServerClock();
+      if (!window.location.pathname.startsWith("/dang-ky-thi") || !dynamicOpenTimesMs.length) return;
+      const nowMs = getServerNowMs();
+      for (const openMs of dynamicOpenTimesMs) {
+        const delta = nowMs - openMs;
+        if (delta >= 100 && delta <= 4000 && !triggeredOpenWindows.has(openMs)) {
+          triggeredOpenWindows.add(openMs);
+          // rot() in Step 2 (BATCH) evaluates eZe(batch, Di()) without an internal timer!
+          // Re-mounting Step 2 via "Thay đổi Kỳ thi" wakes rot() in ~30ms (SPA, zero 3MB reload) + triggers availability preload!
+          const activePanel = document.querySelector(".ant-collapse-item-active");
+          const onBatchStep = activePanel && detectActiveStep(activePanel) === "BATCH";
+          const chgPeriod = onBatchStep ? findChangeButton("thay đổi kỳ") : null;
+          triggerReconnectRefetch();
+          if (isUsingLocalEngine()) recomputeLocalPlan(true);
+          else pollBotTarget();
+          if (chgPeriod && !chgPeriod.disabled) {
+            chgPeriod.click();
+            setInfo("🔔 Đúng giờ mở cổng — đánh thức danh sách đợt thi (0ms SPA)!");
+          } else {
+            setInfo("🔔 Đã tới giờ mở cổng — đang làm mới danh sách đợt thi...");
+          }
+          scheduleDomAssist(60);
+        }
+      }
+    }, 250);
+
+    if (IS_LOCAL_MOCK) {
+      PAGE_WIN.addEventListener("hsa-sim-state", (ev) => {
+        const started = Boolean(ev && ev.detail && ev.detail.started);
+        simStarted = started;
+        lastAutoConfirmedKey = "";
+        lastHighlightedConfirm = false;
+        renderBar();
+        if (simStarted) {
+          if (isUsingLocalEngine()) recomputeLocalPlan(true);
+          else pollBotTarget();
+          scheduleDomAssist(0);
+        } else {
+          clearHighlights();
+          stopTitleBlink();
+        }
+      });
+      // Quick one-time sim_started check on local simulator so Local Mode doesn't wait for Sim panel's first poll
+      fetch("/__mock__/rush", { headers: { Accept: "application/json" } })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d && typeof d.sim_started === "boolean") {
+            simStarted = d.sim_started;
+            recomputeLocalPlan(true);
+            renderBar();
+          }
+        })
+        .catch(() => {});
+    }
+
+    // Safety hydrate: only if script mounted AFTER React's initial /v1/exam/periods fetch (zero extra reqs otherwise!)
+    setTimeout(() => {
+      if (!sawPeriodsRequest && !observedPeriods.length && (window.location.pathname.startsWith("/dang-ky-thi") || window.location.pathname === "/")) {
+        fetch(hsaApiUrl("/v1/exam/periods"), {
+          method: "GET",
+          credentials: "include",
+          headers: { Accept: "application/json" },
+        }).catch(() => {});
+      }
+    }, 450);
+
+    if (runMode === "hybrid") pollBotTarget();
+    else recomputeLocalPlan(true);
+    setInterval(() => {
+      if (runMode === "hybrid") pollBotTarget();
+    }, POLL_MS);
+    setInterval(inspectAndAssistDom, DOM_FALLBACK_MS);
   }
 
-  pollBotTarget();
-  setInterval(pollBotTarget, POLL_MS);
-  setInterval(inspectAndAssistDom, DOM_FALLBACK_MS);
+  if (document.body) {
+    startAssistant();
+  } else {
+    document.addEventListener("DOMContentLoaded", startAssistant, { once: true });
+  }
 })();
