@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         HSA Exam Slot Monitor Helper
 // @namespace    https://id.hsa.edu.vn/
-// @version      2.5.5
-// @description  Trợ lý Multi-Account cho id.hsa.edu.vn (+ mock local 127.0.0.1:8080) & HSA Slot Monitor: chuyển trang SPA 0ms, tự cứu lỗi 503/429 trên Bước 1/3/4, bắt đúng mã lỗi bundle thật (SERVICE_BUSY/RATE_LIMITED/IDEMPOTENCY_IN_PROGRESS) giữ nguyên Idempotency-Key khi Thử lại, tự đánh thức rot() lúc 08:00 bằng SPA re-mount, Pre-flight check, tự refresh phiên 401, rAF turbo & công tắc 🤖 AUTO nối mạch Ca 1 → Ca 2 → VietQR.
+// @version      2.6.0
+// @description  Trợ lý Multi-Account cho id.hsa.edu.vn (+ mock local 127.0.0.1:8080) & HSA Slot Monitor: SPA 0ms, hồi phục 502/504 HTML & periods lỗi bằng offline→online reconnect, bắt XHR error/timeout (ERR_NETWORK) & tự đồng bộ Ca 1 khi retry dính EXAM_ALREADY_REGISTERED, phân biệt 401 UNAUTHENTICATED (chờ auto-refresh) với SESSION_REVOKED, bảo vệ NOT_YET_OPEN không blacklist nhầm ca đẹp, 0ms alternatives fallback + full-location skip, Pre-flight check, rAF turbo & 🤖 AUTO nối mạch Ca 1 → Ca 2 → VietQR.
 // @match        https://id.hsa.edu.vn/*
 // @match        http://127.0.0.1:8080/*
 // @match        http://localhost:8080/*
@@ -223,10 +223,78 @@
     document.title = originalDocTitle;
   }
 
+  function triggerReconnectRefetch() {
+    // TanStack Query (Bc) sets refetchOnReconnect:true globally (even for GET /v1/exam/periods where refetchOnWindowFocus is false!)
+    // Toggling offline -> online triggers onlineManager to immediately refetch ALL errored/stale queries without reloading 3MB JS!
+    try {
+      window.dispatchEvent(new Event("offline"));
+      window.dispatchEvent(new Event("online"));
+    } catch (_) {}
+    window.dispatchEvent(new Event("focus"));
+  }
+
+  let regSyncInFlight = false;
+  async function syncRegistrationsFromApi(navigateIfDone = true) {
+    if (regSyncInFlight) return;
+    regSyncInFlight = true;
+    try {
+      const resp = await fetch(hsaApiUrl("/v1/exam/registrations/me"), {
+        method: "GET",
+        credentials: "include",
+        headers: { Accept: "application/json" },
+      });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const items = (data.items || []).filter((r) => {
+        const st = String(r.status || "").toUpperCase();
+        return st === "PENDING_PAYMENT" || st === "PAID" || st === "COMPLETED";
+      });
+      knownActiveRegs = items.map((r) => ({
+        slot_code: String(r.slotCode || "").trim(),
+        exam_date: r.examDate || isoToDDMMYYYY(r.eventAt),
+        eventAt: r.eventAt || "",
+        status: r.status || "",
+      }));
+      await syncAttemptsToBot(knownActiveRegs);
+      renderPreflightPanel();
+      const maxAtt = (botData && botData.max_attempts) || 2;
+      if (knownActiveRegs.length >= maxAtt) {
+        if (navigateIfDone) navigateSpa("/danh-sach-dang-ky");
+      } else {
+        // Attempt 1 was already committed on server (e.g. silent commit before TCP drop) -> clear stuck error & pick Ca 2!
+        lastAutoConfirmedKey = "";
+        lastHighlightedConfirm = false;
+        const pickOther =
+          findButtonByText(document, "chọn ca thi khác") ||
+          findButtonByText(document, "chọn ngày thi khác") ||
+          findChangeButton("thay đổi đợt") ||
+          findChangeButton("thay đổi ca");
+        if (pickOther && !pickOther.disabled) pickOther.click();
+        scheduleDomAssist(0);
+      }
+    } catch (_) {
+    } finally {
+      regSyncInFlight = false;
+    }
+  }
+
   // --- Read-only API Observer (hook fetch & XHR in page context without modifying requests) ---
   function handleObservedApiResponse(urlStr, method, status, retryAfterHdr, jsonBody) {
     const m = String(method || "GET").toUpperCase();
     const path = String(urlStr || "").split("?")[0];
+
+    // 0. Observe /v1/auth/refresh (only mark dead if refresh itself returns 401/403 or SESSION_REVOKED!)
+    if (m === "POST" && path.endsWith("/v1/auth/refresh")) {
+      if (status >= 200 && status < 300) {
+        sessionExpired401 = false;
+        wasLoggedIn = true;
+        renderBar();
+        renderPreflightPanel();
+      } else if (status === 401 || status === 403) {
+        markSession401();
+      }
+      return;
+    }
 
     // 1. Dynamic registerOpenAt detection from /v1/exam/periods
     if (m === "GET" && path.endsWith("/v1/exam/periods") && status >= 200 && status < 300 && jsonBody) {
@@ -263,7 +331,8 @@
 
     // 3. Observe /v1/me/bootstrap directly
     if (m === "GET" && path.endsWith("/v1/me/bootstrap")) {
-      if (status === 401) {
+      const bcode = String((jsonBody && jsonBody.code) || "").toUpperCase();
+      if (status === 401 && bcode === "SESSION_REVOKED") {
         markSession401();
       } else if (status >= 200 && status < 300 && jsonBody) {
         applyBootstrapData(jsonBody);
@@ -271,10 +340,11 @@
       return;
     }
 
-    // 4. Observe POST /v1/exam/registrations directly (exact RFC 7807 codes)
+    // 4. Observe POST /v1/exam/registrations directly (exact RFC 7807 codes + 502/504/ERR_NETWORK)
     if (m === "POST" && path.endsWith("/v1/exam/registrations")) {
       if (status >= 200 && status < 300 && jsonBody) {
-        retryBackoffMs = 1800;
+        sessionExpired401 = false;
+        retryBackoffMs = 1500;
         retryNotBefore = 0;
         stopTitleBlink();
         const code = String(jsonBody.slotCode || "").trim();
@@ -296,20 +366,51 @@
         return;
       }
 
+      const code = String((jsonBody && jsonBody.code) || "").toUpperCase();
       if (status === 401) {
-        markSession401();
+        // Distinguish permanent SESSION_REVOKED vs transient UNAUTHENTICATED (auto-refreshed by axios sr!)
+        if (code === "SESSION_REVOKED") {
+          markSession401();
+        } else {
+          setInfo("🔄 Phiên tạm hết hạn — đang tự làm mới token...");
+        }
         return;
       }
 
-      const code = String((jsonBody && jsonBody.code) || "").toUpperCase();
-      if (status === 429 || status === 503 || status === 500 ||
+      if (code === "CSRF_FAILED") {
+        tryRefreshSession().then(() => scheduleDomAssist(200));
+        setInfo("🔄 Làm mới mã bảo mật CSRF...");
+        return;
+      }
+
+      if (code === "IDEMPOTENCY_KEY_REUSED") {
+        // Generate a fresh key on next confirm click instead of looping on the reused key
+        lastAutoConfirmedKey = "";
+        retryNotBefore = Date.now() + 800;
+        setInfo("🔄 Khóa trùng — tạo mã giao dịch mới...");
+        scheduleDomAssist(850);
+        return;
+      }
+
+      if (code === "EXAM_REGISTRATION_NOT_YET_OPEN") {
+        // NEVER blacklist #1 target as FULL just because local clock was slightly early! Wait 1s and retry!
+        lastAutoConfirmedKey = "";
+        retryNotBefore = Date.now() + 1000;
+        setInfo("⏰ Sắp đến giờ mở cổng — đợi 1s thử lại...");
+        scheduleDomAssist(1050);
+        return;
+      }
+
+      if (status === 0 || status === 408 || status === 429 || status === 500 ||
+          status === 502 || status === 503 || status === 504 ||
           code === "REGISTRATION_COOLDOWN" || code === "SERVICE_BUSY" ||
           code === "RATE_LIMITED" || code === "IDEMPOTENCY_IN_PROGRESS" || code === "INTERNAL_ERROR") {
         const raSec = parseInt(retryAfterHdr || "", 10);
         const waitMs = Number.isFinite(raSec) && raSec > 0 ? raSec * 1000 : retryBackoffMs;
         retryNotBefore = Date.now() + waitMs;
-        retryBackoffMs = Math.min(retryBackoffMs * 1.5, 10000);
-        setInfo(`⏳ Nghẽn ${status}${code ? ` (${code})` : ""} — chờ ${Math.ceil(waitMs / 1000)}s...`);
+        retryBackoffMs = Math.min(retryBackoffMs * 1.4, 8000);
+        const tag = status === 0 ? "ERR_NETWORK" : `${status}${code ? ` ${code}` : ""}`;
+        setInfo(`⏳ Nghẽn ${tag} — thử lại sau ${Math.ceil(waitMs / 1000)}s...`);
         return;
       }
 
@@ -323,7 +424,8 @@
       }
 
       if (code === "PHONE_NOT_VERIFIED" || code === "PROFILE_PHOTOS_MISSING" ||
-          code === "PROFILE_FACE_NOT_VERIFIED" || code === "IDENTITY_NOT_VERIFIED") {
+          code === "PROFILE_FACE_NOT_VERIFIED" || code === "IDENTITY_NOT_VERIFIED" ||
+          code === "CANDIDATE_OVERAGE_NOT_APPROVED") {
         if (code === "PHONE_NOT_VERIFIED") webIdentity.phoneVerified = false;
         if (code === "PROFILE_PHOTOS_MISSING") webIdentity.hasAllPhotos = false;
         if (code === "PROFILE_FACE_NOT_VERIFIED") webIdentity.faceBlocking = true;
@@ -333,7 +435,8 @@
         return;
       }
 
-      if (code === "EXAM_SLOT_FULL" || code === "EXAM_SLOT_NOT_OPEN" || code === "EXAM_DATE_TOO_CLOSE") {
+      if (code === "EXAM_SLOT_FULL" || code === "EXAM_SLOT_NOT_OPEN" ||
+          code === "EXAM_DATE_TOO_CLOSE" || code === "EXAM_REGISTRATION_CLOSED") {
         lastAutoConfirmedKey = "";
         if (currentTarget) {
           reportSlotStatus(currentTarget.slot_key, currentTarget.slot_code, "full", `api_${code.toLowerCase()}`)
@@ -350,20 +453,23 @@
       }
 
       if (code === "EXAM_ALREADY_REGISTERED" || code === "EXAM_PERIOD_QUOTA_EXCEEDED") {
-        playAlertBeep(620, 260);
-        setInfo(code === "EXAM_PERIOD_QUOTA_EXCEEDED" ? "⚠️ Đã đủ số lượt đăng ký/kỳ!" : "⚠️ Đã đăng ký ca thi này!");
+        // Could happen after a TCP drop/504 where the server DID commit the slot! Sync real registrations & continue!
+        setInfo(code === "EXAM_PERIOD_QUOTA_EXCEEDED"
+          ? "✅ Đã đủ lượt đăng ký — đang đồng bộ danh sách..."
+          : "✅ Ca này đã ghi nhận trên server — đồng bộ để chọn tiếp Ca 2...");
+        syncRegistrationsFromApi(true);
         return;
       }
     }
 
-    // 5. Generic 429/503 Retry-After awareness on any /v1/exam/* request
-    if (path.includes("/v1/exam/") && (status === 429 || status === 503)) {
+    // 5. Generic 0/408/429/500/502/503/504 Retry-After awareness on any /v1/exam/* request
+    if (path.includes("/v1/exam/") && (status === 0 || status === 408 || status === 429 || status >= 500)) {
       const raSec = parseInt(retryAfterHdr || "", 10);
       const waitMs = Number.isFinite(raSec) && raSec > 0 ? raSec * 1000 : retryBackoffMs;
       retryNotBefore = Date.now() + waitMs;
-      retryBackoffMs = Math.min(retryBackoffMs * 1.5, 10000);
+      retryBackoffMs = Math.min(retryBackoffMs * 1.4, 8000);
     } else if (path.includes("/v1/exam/") && status >= 200 && status < 300) {
-      retryBackoffMs = 1800;
+      retryBackoffMs = 1500;
     }
   }
 
@@ -388,7 +494,9 @@
                   () => handleObservedApiResponse(urlStr, method, resp.status, ra, null)
                 );
               } catch (_) {}
-            }).catch(() => {});
+            }).catch(() => {
+              handleObservedApiResponse(urlStr, method, 0, null, null);
+            });
           }
           return prom;
         };
@@ -415,6 +523,11 @@
               handleObservedApiResponse(this.__hsaUrl, this.__hsaMethod, this.status, ra, parsed);
             } catch (_) {}
           });
+          const onNetDrop = () => {
+            try { handleObservedApiResponse(this.__hsaUrl, this.__hsaMethod, 0, null, null); } catch (_) {}
+          };
+          this.addEventListener("error", onNetDrop);
+          this.addEventListener("timeout", onNetDrop);
         }
         return origSend.apply(this, arguments);
       };
@@ -1389,10 +1502,12 @@
       return true;
     }
 
-    // Smart Retry-After / exponential backoff on transient 503/429 "Thử lại" button (preserves Idempotency-Key L.current!)
+    // Smart Retry-After / exponential backoff on transient 503/429/502/504/ERR_NETWORK "Thử lại" button (preserves Idempotency-Key L.current!)
     const retryBtn = findButtonByText(document, "thử lại");
     if (retryBtn) {
-      if (!retryBtn.disabled && now >= retryNotBefore && now - lastRetryBtnAt >= retryBackoffMs) {
+      const confirmEl = findButtonByText(document, "xác nhận và đăng ký");
+      const isConfirmBusy = Boolean(confirmEl && (confirmEl.disabled || confirmEl.classList.contains("ant-btn-loading")));
+      if (!retryBtn.disabled && !isConfirmBusy && now >= retryNotBefore && now - lastRetryBtnAt >= retryBackoffMs) {
         lastRetryBtnAt = now;
         retryBtn.click();
         scheduleDomAssist(300);
@@ -1435,11 +1550,14 @@
       return;
     }
     const elapsed = now - staleOpenSince;
-    if (elapsed >= 1500 && elapsed < 3800) {
-      window.dispatchEvent(new Event("focus"));
+    if (elapsed >= 1200 && elapsed < 4500) {
+      if (now - lastFocusRefetchAt >= 1200) {
+        lastFocusRefetchAt = now;
+        triggerReconnectRefetch();
+      }
       return;
     }
-    if (elapsed >= 4000) {
+    if (elapsed >= 5000) {
       const lastReload = Number(sessionStorage.getItem("hsa_stale_reload_at") || "0");
       if (now - lastReload >= 12000) {
         sessionStorage.setItem("hsa_stale_reload_at", String(now));
@@ -1511,7 +1629,12 @@
       const targetKey = currentTarget.slot_key || currentTarget.slot_code;
       const now = Date.now();
 
-      if (autoConfirm && !isBusy && gapSafe && targetKey &&
+      if (isBusy) {
+        setInfo(`⏳ Đang gửi đăng ký ${currentTarget.slot_code}...`);
+        return;
+      }
+
+      if (autoConfirm && gapSafe && targetKey && now >= retryNotBefore &&
           lastAutoConfirmedKey !== targetKey && now - lastAutoConfirmAt >= 1500) {
         lastAutoConfirmedKey = targetKey;
         lastAutoConfirmAt = now;
@@ -1541,14 +1664,14 @@
     const step = detectActiveStep(activePanel);
     const cards = Array.from(activePanel.querySelectorAll('[role="button"]'));
     if (!cards.length) {
-      // got() / aot() / xot() render ONLY <kr error=.../> on 503/429 with NO "Thử lại" button!
-      // Trigger window "focus" (respecting backoff) so React Query (refetchOnWindowFocus:"always") retries in ~2s instead of 15s/never.
+      // got() / aot() / xot() render ONLY <kr error=.../> on 503/502/504/429 with NO "Thử lại" button!
+      // Trigger offline->online reconnect refetch so TanStack Query retries BOTH periods AND availability without 3MB reload!
       const panelErr = activePanel.querySelector(".ant-alert-error");
       const nowMs = Date.now();
-      if (panelErr && nowMs >= retryNotBefore && nowMs - lastFocusRefetchAt >= Math.max(1800, retryBackoffMs)) {
+      if (panelErr && nowMs >= retryNotBefore && nowMs - lastFocusRefetchAt >= Math.max(1500, retryBackoffMs)) {
         lastFocusRefetchAt = nowMs;
-        setInfo(`🔄 Tải lại bước ${step} sau lỗi nghẽn...`);
-        window.dispatchEvent(new Event("focus"));
+        setInfo(`🔄 Hồi phục bước ${step} sau lỗi nghẽn (0ms SPA)...`);
+        triggerReconnectRefetch();
       }
       if (step === "PERIOD" || step === "BATCH") maybeEscapeStalePeriodsCache("danh sách trống / lỗi tải");
       return;
